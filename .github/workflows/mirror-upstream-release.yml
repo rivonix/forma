@@ -1,0 +1,184 @@
+name: Mirror upstream stable release
+
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: mirror-upstream-stable-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UPSTREAM: wrong-nebula/forma
+
+jobs:
+  validate:
+    if: github.repository == 'rivonix/forma' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+      sha: ${{ steps.source.outputs.sha }}
+      published: ${{ steps.source.outputs.published }}
+    steps:
+      - name: Identify the upstream stable release
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! "$tag" =~ $stable ]]; then
+            echo 'The upstream latest release is not a stable semantic version.' >&2
+            exit 1
+          fi
+          published_tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
+          latest=$(printf '%s\n' "$published_tags" | { grep -E "$stable" || true; } | sort -V | tail -n 1)
+          if [[ -n "$latest" && "$latest" != "$tag" && $(printf '%s\n' "$latest" "$tag" | sort -V | tail -n 1) == "$latest" ]]; then
+            echo "Fork release $latest is newer than upstream $tag."
+            exit 0
+          fi
+          sha=$(gh api "repos/$UPSTREAM/commits/$tag" --jq '.sha')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          {
+            echo "tag=$tag"
+            echo "sha=$sha"
+            if grep -Fxq "$tag" <<< "$published_tags"; then
+              echo 'published=true'
+            else
+              echo 'published=false'
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out the upstream release
+        if: steps.source.outputs.published == 'false'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.source.outputs.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        if: steps.source.outputs.published == 'false'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Verify the bundled WASM and Codex package
+        if: steps.source.outputs.published == 'false'
+        env:
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          git ls-files --error-unmatch package.json bin/forma.mjs bin/forma-mcp.mjs lib/index.mjs wasm/forma.wasm SKILL.md LICENSE
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const manifest = JSON.parse(readFileSync('package.json', 'utf8'));
+          assert.equal(manifest.name, 'forma-3d');
+          assert.equal(`v${manifest.version}`, process.env.RELEASE_TAG);
+          assert.deepEqual(Object.keys(manifest.dependencies ?? {}), []);
+          assert.equal(readFileSync('wasm/forma.wasm').subarray(0, 4).toString('hex'), '0061736d');
+          NODE
+          test "$(node bin/forma.mjs --version)" = "forma ${RELEASE_TAG#v}"
+          npm test
+
+  publish:
+    needs: validate
+    if: needs.validate.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Verify the fork tag and publish its GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          UPSTREAM_SHA: ${{ needs.validate.outputs.sha }}
+          WAS_PUBLISHED: ${{ needs.validate.outputs.published }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          git init "$RUNNER_TEMP/forma-release"
+          cd "$RUNNER_TEMP/forma-release"
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          gh auth setup-git --hostname github.com
+          git fetch --no-tags upstream "refs/tags/$RELEASE_TAG:refs/forma/upstream"
+          [[ $(git rev-parse 'refs/forma/upstream^{commit}') == "$UPSTREAM_SHA" ]]
+
+          fetch_fork_tag() {
+            local status
+            if git ls-remote --exit-code --refs origin "refs/tags/$RELEASE_TAG" >/dev/null; then
+              git fetch --no-tags origin "+refs/tags/$RELEASE_TAG:refs/forma/fork-tag" >&2
+              git rev-parse 'refs/forma/fork-tag^{commit}'
+            else
+              status=$?
+              if [[ "$status" != 2 ]]; then return "$status"; fi
+            fi
+          }
+
+          verify_tag() {
+            local target=$1
+            if [[ "$target" == "$UPSTREAM_SHA" ]]; then return; fi
+            # Snapshot tags must match the upstream source and retain the workflow tree of their fork parent.
+            git log -1 --format=%B "$target" | grep -Fx "Upstream-Commit: $UPSTREAM_SHA" >/dev/null
+            git diff --exit-code "$UPSTREAM_SHA" "$target" -- . ':(top,exclude).github/workflows'
+            git diff --exit-code "$target^" "$target" -- .github/workflows
+          }
+
+          target=$(fetch_fork_tag)
+          if [[ "$WAS_PUBLISHED" == true && -z "$target" ]]; then
+            echo "Published tag $RELEASE_TAG is missing from the fork." >&2
+            exit 1
+          fi
+          if [[ -z "$target" ]]; then
+            push_log="$RUNNER_TEMP/forma-tag-push.log"
+            if ! git push origin "$UPSTREAM_SHA:refs/tags/$RELEASE_TAG" >"$push_log" 2>&1; then
+              target=$(fetch_fork_tag)
+              if [[ -z "$target" ]]; then
+                if ! grep -Ei 'workflow.*scope|scope.*workflow|workflow.*permission|permission.*workflow|\.github/workflows/' "$push_log"; then
+                  cat "$push_log" >&2
+                  exit 1
+                fi
+                git fetch --no-tags origin "refs/heads/$DEFAULT_BRANCH:refs/forma/fork-main"
+                fork_main=$(git rev-parse refs/forma/fork-main)
+                git read-tree "$UPSTREAM_SHA"
+                git rm -rqf --cached --ignore-unmatch -- .github/workflows
+                git read-tree --prefix=.github/workflows/ "$fork_main:.github/workflows"
+                snapshot=$(git -c user.name='github-actions[bot]' \
+                  -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                  commit-tree "$(git write-tree)" -p "$fork_main" \
+                  -m "Mirror upstream stable release $RELEASE_TAG" -m "Upstream-Commit: $UPSTREAM_SHA")
+                verify_tag "$snapshot"
+                git push origin "$snapshot:refs/tags/$RELEASE_TAG"
+              fi
+            fi
+            target=$(fetch_fork_tag)
+          fi
+          [[ -n "$target" ]]
+          verify_tag "$target"
+
+          if [[ "$WAS_PUBLISHED" == true ]]; then
+            echo "Verified existing stable release $RELEASE_TAG."
+            exit 0
+          fi
+          notes="$RUNNER_TEMP/forma-release-notes.md"
+          {
+            printf 'Mirrors [%s %s](https://github.com/%s/releases/tag/%s).\n\n' "$UPSTREAM" "$RELEASE_TAG" "$UPSTREAM" "$RELEASE_TAG"
+            printf 'Upstream commit: `%s`\n' "$UPSTREAM_SHA"
+            if [[ "$target" != "$UPSTREAM_SHA" ]]; then
+              printf '\nThe source matches the upstream commit. This tag retains the fork’s `.github/workflows/` directory.\n'
+            fi
+          } > "$notes"
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$RELEASE_TAG" --notes-file "$notes" --latest
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
+            --jq 'select(.draft == false and .prerelease == false) | .html_url' | grep -F "https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG"
