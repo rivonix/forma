@@ -220,11 +220,23 @@ impl EdgeSelector {
                 }
             }
             Self::Horizontal => d.z.abs() < 0.2 * len,
-            Self::TopRim => (pu.z - bmax.z).abs() < eps && (pv.z - bmax.z).abs() < eps,
-            Self::BottomRim => (pu.z - bmin.z).abs() < eps && (pv.z - bmin.z).abs() < eps,
+            Self::TopRim => {
+                (pu.z - bmax.z).abs() < eps
+                    && (pv.z - bmax.z).abs() < eps
+                    && (faces.len() != 2
+                        || mesh.dihedral_angle(faces[0], faces[1]).to_degrees() >= 2.0)
+            }
+            Self::BottomRim => {
+                (pu.z - bmin.z).abs() < eps
+                    && (pv.z - bmin.z).abs() < eps
+                    && (faces.len() != 2
+                        || mesh.dihedral_angle(faces[0], faces[1]).to_degrees() >= 2.0)
+            }
             Self::OuterRim => {
-                ((pu.z - bmax.z).abs() < eps && (pv.z - bmax.z).abs() < eps)
-                    || ((pu.z - bmin.z).abs() < eps && (pv.z - bmin.z).abs() < eps)
+                (((pu.z - bmax.z).abs() < eps && (pv.z - bmax.z).abs() < eps)
+                    || ((pu.z - bmin.z).abs() < eps && (pv.z - bmin.z).abs() < eps))
+                    && (faces.len() != 2
+                        || mesh.dihedral_angle(faces[0], faces[1]).to_degrees() >= 2.0)
             }
             Self::Sharp { min_deg } => {
                 if faces.len() == 2 {

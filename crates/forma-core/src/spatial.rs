@@ -246,11 +246,13 @@ fn tri_tri_closest(t1: &[Vec3; 3], t2: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
 }
 
 fn point_inside_tris(tris: &[FastTri], p: Vec3) -> bool {
+    point_inside_triangles(tris.iter().map(|t| t.v), p)
+}
+
+pub(crate) fn point_inside_triangles(tris: impl Iterator<Item = [Vec3; 3]>, p: Vec3) -> bool {
     let mut sum = 0.0;
-    for t in tris {
-        let a = t.v[0] - p;
-        let b = t.v[1] - p;
-        let c = t.v[2] - p;
+    for [a, b, c] in tris {
+        let (a, b, c) = (a - p, b - p, c - p);
         let la = a.len();
         let lb = b.len();
         let lc = c.len();

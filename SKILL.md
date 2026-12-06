@@ -1,11 +1,15 @@
 ---
 name: forma
-description: Create, modify, inspect, render, and export watertight 3D polyhedral models in milliseconds using Forma (a ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D modeling engine). Use whenever a task involves 3D mesh/CAD generation, mechanical parts, gears, enclosures, brackets, threads, lofts, pipes, booleans, .glb/faceted .step/.3mf/.stl/.obj/.blend export, 4-view .png studio previews, or dimensioned .svg engineering blueprints.
+description: Create, modify, inspect, render, and export watertight 3D polyhedral models in milliseconds using Forma (a ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D modeling engine). Use whenever a task involves 3D mesh/CAD generation, mechanical parts, gears, enclosures, brackets, threads, lofts, pipes, booleans, .glb/analytic B-Rep .step/.3mf/.stl/.obj/.blend export, 4-view .png studio previews, or dimensioned .svg engineering blueprints.
 ---
 
 # Forma — Headless 3D Modeling Skill
 
 Forma is a lightweight pure-Rust headless 3D modeling engine (~1.7 MB native / ~0.8 MB WASM) built for AI agents. It evaluates a compact declarative pipe language (`Forma-Pipe`) into strict, watertight polyhedral solid geometry in ~5–17 ms with zero GPU required.
+
+## Cross-engine goal planner
+
+For a standalone CAD operation, use Forma directly or define a Forma product. For cross-engine work, request named outputs through `achieve`; a render can consume the Forma mesh directly. [Goal planner guide](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md)
 
 ## 1. Choose Your Interface
 
@@ -37,9 +41,11 @@ forma lint --json script.forma                   # Deterministic Layer A lint + 
 
 # Multi-part export/render: ALWAYS pass --scene to include ALL named parts!
 # (Omitting --scene exports ONLY the last-modified part.)
+# --out: .glb, .blend, .obj, .3mf, .stl, or .step
+# --render: --view quad|front|back|right|left|top|iso
 forma eval --strict --critique --scene \
-  --out scene.glb \                              # .glb, .blend, .obj, .3mf, .stl, or .step
-  --render preview.png \                         # --view quad|front|back|right|left|top|iso
+  --out scene.glb \
+  --render preview.png \
   --draw blueprint.svg <<'EOF'
 ...Forma-Pipe script...
 EOF

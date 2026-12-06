@@ -3,6 +3,7 @@
 //! - 2D polygon extrusion with arbitrary inner holes (mutual-visibility bridge + ear-clipping)
 //! - Variable-scale & twist 3D rail sweep (`make_sweep_advanced`)
 
+use crate::analytic::{AnalyticSurface, SurfaceRef};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use smallvec::{smallvec, SmallVec};
@@ -481,14 +482,26 @@ pub fn make_extrude_2d_with_holes(
     // Triangulate top cap (CCW -> +Z) and bottom cap (CW -> -Z)
     let top_tris = ear_clip_2d(&stitched_pts, &stitched_top);
     let bot_tris = ear_clip_2d(&stitched_pts, &stitched_bot);
+    let s_top = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, z_hi), Vec3::Z));
+    let s_bot = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, z_lo), -Vec3::Z));
+    let side_count = m.faces.len();
     for [a, b, c] in top_tris {
-        m.add_face(smallvec![a, b, c], op_id, Some("top"));
+        let fi = m.add_face(smallvec![a, b, c], op_id, Some("top"));
+        m.faces[fi].surface = Some(SurfaceRef::new(s_top, true));
     }
     for [a, b, c] in bot_tris {
-        m.add_face(smallvec![a, c, b], op_id, Some("bottom"));
+        let fi = m.add_face(smallvec![a, c, b], op_id, Some("bottom"));
+        m.faces[fi].surface = Some(SurfaceRef::new(s_bot, true));
     }
-
     m.ensure_outward_winding();
+    for fi in 0..side_count {
+        let n = m.face_normal(fi);
+        if n.len_sq() > 0.5 {
+            let p0 = m.verts[m.faces[fi].verts[0]];
+            let sid = m.add_surface(AnalyticSurface::plane(p0, n));
+            m.faces[fi].surface = Some(SurfaceRef::new(sid, true));
+        }
+    }
     Ok(m)
 }
 

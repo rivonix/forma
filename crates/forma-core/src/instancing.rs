@@ -579,6 +579,17 @@ pub struct SceneExportNode<'a> {
     pub trs: Trs,
 }
 
+impl<'a> SceneExportNode<'a> {
+    /// Borrow the prototype when possible, or bake the placement into world coordinates.
+    pub fn world_mesh(&self) -> std::borrow::Cow<'a, PolyMesh> {
+        if self.trs.is_identity() {
+            std::borrow::Cow::Borrowed(self.mesh.as_ref())
+        } else {
+            std::borrow::Cow::Owned(self.trs.transform_mesh(self.mesh))
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DedupInstance<'a> {
     pub name: &'a str,

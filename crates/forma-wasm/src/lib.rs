@@ -3,7 +3,7 @@
 //!   cargo build --release --target wasm32-unknown-unknown --manifest-path crates/forma-wasm/Cargo.toml
 
 use forma_core::{MeshInvariants, Scene};
-use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
+use forma_lang::{eval_script_with_unit, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -199,7 +199,7 @@ pub unsafe extern "C" fn forma_session_set_unit(
         let Some(scene) = s.sessions.get_mut(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        scene.unit = unit;
+        scene.set_unit(unit);
         s.set_ok_str(unit.symbol())
     })
 }
@@ -259,6 +259,33 @@ pub unsafe extern "C" fn forma_session_eval(
     dialect: u32,
     strict: u32,
 ) -> u32 {
+    // SAFETY: Same code slice contract, with no unit override.
+    unsafe { forma_session_eval_with_unit(id, code_ptr, code_len, dialect, strict, std::ptr::null(), 0) }
+}
+
+/// Evaluate with an optional transactional unit override.
+///
+/// # Safety
+/// Each pointer must be readable for its corresponding nonzero length.
+#[no_mangle]
+pub unsafe extern "C" fn forma_session_eval_with_unit(
+    id: u32,
+    code_ptr: *const u8,
+    code_len: usize,
+    dialect: u32,
+    strict: u32,
+    unit_ptr: *const u8,
+    unit_len: usize,
+) -> u32 {
+    let unit = if unit_ptr.is_null() {
+        None
+    } else {
+        // SAFETY: The caller supplies a readable unit slice.
+        match unsafe { read_utf8(unit_ptr, unit_len) }.and_then(|name| forma_core::Unit::parse(&name)) {
+            Ok(unit) => Some(unit),
+            Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+        }
+    };
     // SAFETY: Caller upholds the `# Safety` contract for `code_ptr`/`code_len`.
     let code = match unsafe { read_utf8(code_ptr, code_len) } {
         Ok(s) => s,
@@ -275,7 +302,7 @@ pub unsafe extern "C" fn forma_session_eval(
             return s.set_err(format!("invalid session id {id}"));
         };
         scene.strict_manifold = strict != 0;
-        match eval_script(scene, d, &code) {
+        match eval_script_with_unit(scene, d, &code, unit) {
             Ok(obs) => {
                 let payload = serde_json::to_string(&obs).unwrap_or_else(|e| {
                     json!({ "ok": false, "text": format!("ERR: {e}") }).to_string()
@@ -477,6 +504,15 @@ pub unsafe extern "C" fn forma_session_export(
         let Some(scene) = s.sessions.get_mut(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
+        if ext == "glb" {
+            return match scene.export_part_glb_bytes(part_opt.as_deref()) {
+                Ok(bytes) => {
+                    scene.mark_exported();
+                    s.set_ok_bytes(bytes)
+                }
+                Err(e) => s.set_err(e.to_string()),
+            };
+        }
         let mesh = match scene.merged_mesh(part_opt.as_deref()) {
             Ok(m) => m,
             Err(e) => return s.set_err(e.to_string()),

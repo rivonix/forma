@@ -1725,17 +1725,10 @@ pub fn audit_scene(
     material: &MaterialProfile,
     options: &DfmOptions,
 ) -> DfmReport {
-    let names = scene.part_names();
-    if names.is_empty() {
-        return audit_mesh(&PolyMesh::new(), printer, material, options);
-    }
-
-    let mut raw_parts: Vec<(String, &PolyMesh)> = Vec::with_capacity(names.len());
-    for name in names {
-        if let Ok(part) = scene.get_part(&name) {
-            raw_parts.push((name, part.as_ref()));
-        }
-    }
+    let raw_parts: Vec<_> = scene
+        .placed_nodes()
+        .map(|node| (node.name, node.world_mesh()))
+        .collect();
     if raw_parts.is_empty() {
         return audit_mesh(&PolyMesh::new(), printer, material, options);
     }
@@ -1785,11 +1778,11 @@ pub fn audit_scene(
 
     let mut empty_part_names: Vec<String> = Vec::new();
     let mut merged = PolyMesh::new();
-    let mut parts: Vec<(String, &PolyMesh, std::ops::Range<usize>, Aabb)> =
+    let mut parts: Vec<(&str, &PolyMesh, std::ops::Range<usize>, Aabb)> =
         Vec::with_capacity(raw_parts.len());
-    for (name, part) in raw_parts {
+    for &(name, ref part) in &raw_parts {
         if part.verts.is_empty() || part.faces.is_empty() {
-            empty_part_names.push(name);
+            empty_part_names.push(name.to_owned());
             continue;
         }
         let start = merged.faces.len();

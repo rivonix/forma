@@ -158,3 +158,23 @@ fn layer_a_lint_detects_all_failure_modes() {
     let critique = r_raw.critique_text().expect("expected critique lines");
     assert!(critique.contains("lint[INFO|RAW_BOX]: b:"), "{critique}");
 }
+
+#[test]
+fn contacts_cover_transformed_instances_and_large_assemblies() {
+    let mut code = String::from("body=box(3,3,3,at=(5,0,0))\n_pin=box(1,1,1)\ninst(_pin, at=(5,0,0), name=\"pin\")\n");
+    for i in 0..64 {
+        code.push_str(&format!("other{i}=box(1,1,1,at=({},0,0))\n", 20 + i * 2));
+    }
+    let report = eval_clean_scene(&code).lint(LintOptions::default());
+    assert_eq!(report.contacts.len(), 1);
+    assert_eq!(
+        (&*report.contacts[0].a, &*report.contacts[0].b, report.contacts[0].kind),
+        ("body", "pin", ContactKind::Intersecting)
+    );
+    assert!(!report.findings.iter().any(|f| f.code == "CONTACT_CHECK_INCOMPLETE"));
+
+    let dense = eval_clean_scene("_p=box(1,1,1)\ninst(_p,at=[(0,3*i,0) for i in range(65)])");
+    let report = dense.lint(LintOptions::default());
+    assert!(!report.clean);
+    assert!(report.findings.iter().any(|f| f.code == "CONTACT_CHECK_INCOMPLETE"));
+}

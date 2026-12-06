@@ -2,11 +2,11 @@
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
 use crate::boolean::{boolean_op, BoolOp, OverlapCheck};
-use crate::export::export_mesh_with_unit;
+use crate::export::{export_mesh_with_name, export_mesh_with_unit, write_named_glb_bytes};
 use crate::features::{extract_features, MeshFeatures};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
-use crate::invariants::MeshInvariants;
-use crate::math::Vec3;
+use crate::invariants::{DisplayVolume, MeshInvariants};
+use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
 use crate::ops;
 use crate::primitives;
@@ -100,6 +100,24 @@ pub struct SceneInstance {
     pub group: Option<String>,
 }
 
+/// World bounds allow the contact sweep to skip most pairs without copying instance geometry.
+struct ContactMesh<'a> {
+    name: &'a str,
+    source: &'a PolyMesh,
+    transform: Option<Trs>,
+    bounds: Aabb,
+    transformed: std::cell::OnceCell<PolyMesh>,
+}
+
+impl ContactMesh<'_> {
+    fn mesh(&self) -> &PolyMesh {
+        match self.transform {
+            Some(trs) => self.transformed.get_or_init(|| trs.transform_mesh(self.source)),
+            None => self.source,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SceneSnapshot {
     parts: BTreeMap<String, Arc<CachedPart>>,
@@ -162,6 +180,16 @@ impl Default for Scene {
     }
 }
 
+fn observed_volume_delta(previous: f64, current: f64) -> f64 {
+    let delta = current - previous;
+    let tolerance = previous.abs().max(current.abs()) * 1e-9;
+    if delta.abs() > tolerance {
+        delta
+    } else {
+        0.0
+    }
+}
+
 impl Scene {
     pub fn new() -> Self {
         Self {
@@ -191,6 +219,15 @@ impl Scene {
     /// Monotonic revision counter bumped whenever scene geometry, units, or rollback/undo state mutates.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Change the model unit as a standalone, undoable edit.
+    pub fn set_unit(&mut self, unit: Unit) {
+        if self.unit != unit {
+            self.push_undo();
+            self.unit = unit;
+            self.revision += 1;
+        }
     }
 
     /// Record that the current scene revision has been visually rendered (e.g. PNG preview).
@@ -281,31 +318,8 @@ impl Scene {
         let ext = Path::new(path_or_key).extension().and_then(|s| s.to_str());
         let mut mesh = if let Some(bytes) = self.assets.get(path_or_key) {
             crate::import::import_mesh_bytes_with_opts(bytes, ext.unwrap_or("glb"), yup)?
-        } else if !self.allow_fs_import {
-            return Err(format!(
-                "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
-            ));
         } else {
-            let target_path = Path::new(path_or_key);
-            if let Some(ref root) = self.fs_import_root {
-                let canon_root = std::fs::canonicalize(root).map_err(|e| {
-                    format!(
-                        "invalid filesystem import root '{}': {e}",
-                        root.display()
-                    )
-                })?;
-                let canon_file = std::fs::canonicalize(target_path)
-                    .map_err(|e| format!("cannot resolve import path '{path_or_key}': {e}"))?;
-                if !canon_file.starts_with(&canon_root) {
-                    return Err(format!(
-                        "filesystem import path '{path_or_key}' escapes allowed directory '{}'",
-                        root.display()
-                    ));
-                }
-                crate::import::import_mesh_with_opts(&canon_file, yup)?
-            } else {
-                crate::import::import_mesh_with_opts(target_path, yup)?
-            }
+            crate::import::import_mesh_with_opts(&self.resolve_import_path(path_or_key)?, yup)?
         };
         // glTF positions are always metres (and `.glb` export scales to
         // metres), so convert them back to the scene unit. `.obj`/`.stl`
@@ -317,6 +331,47 @@ impl Scene {
             mesh.scale(Vec3::new(s, s, s));
         }
         Ok(mesh)
+    }
+
+    fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
+        if !self.allow_fs_import {
+            return Err(format!(
+                "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
+            ));
+        }
+        let target = Path::new(path_or_key);
+        let Some(root) = &self.fs_import_root else {
+            return Ok(target.to_owned());
+        };
+        let canon_root = std::fs::canonicalize(root)
+            .map_err(|e| format!("invalid filesystem import root '{}': {e}", root.display()))?;
+        let canon_file = std::fs::canonicalize(target)
+            .map_err(|e| format!("cannot resolve import path '{path_or_key}': {e}"))?;
+        if !canon_file.starts_with(&canon_root) {
+            return Err(format!(
+                "filesystem import path '{path_or_key}' escapes allowed directory '{}'",
+                root.display()
+            ));
+        }
+        Ok(canon_file)
+    }
+
+    /// Read a GLB as named, static CAD parts. Positions use the current scene's unit.
+    pub fn load_glb_parts(&self, path_or_key: &str, yup: Option<bool>) -> Result<Vec<(String, PolyMesh)>, String> {
+        let mut parts = if let Some(bytes) = self.assets.get(path_or_key) {
+            crate::import::read_glb_parts(bytes, yup)?
+        } else {
+            let path = self.resolve_import_path(path_or_key)?;
+            // Use the same bounded file read as single-part imports.
+            crate::import::read_glb_parts_file(&path, yup)?
+        };
+        let scale = 1.0 / self.unit.meters_per_unit();
+        if scale != 1.0 {
+            for (_, mesh) in &mut parts {
+                mesh.scale(Vec3::new(scale, scale, scale));
+            }
+        }
+        Ok(parts)
     }
 
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk.
@@ -444,6 +499,19 @@ impl Scene {
         crate::export::export_mesh_bytes_with_unit(mesh, ext, self.unit)
     }
 
+    /// Export the selected or last modified part as GLB, preserving its name.
+    /// A scene with only instances is exported as a merged mesh.
+    pub fn export_part_glb_bytes(&self, part: Option<&str>) -> Result<Vec<u8>, SceneError> {
+        if let Some(name) = part.or_else(|| self.last_part_name()) {
+            let mesh = self.get_part(name)?;
+            return write_named_glb_bytes(mesh, true, self.unit, name)
+                .map_err(SceneError::OpFailed);
+        }
+        let mesh = self.merged_scene_mesh()?;
+        self.export_mesh_bytes(&mesh, "glb")
+            .map_err(SceneError::OpFailed)
+    }
+
     /// Export ALL named scene parts and lightweight instances as a hierarchical glTF 2.0 `.glb`
     /// with automatic O(V) structural/geometric deduplication.
     pub fn export_scene_glb_bytes(&self, yup: bool) -> Result<Vec<u8>, SceneError> {
@@ -454,29 +522,71 @@ impl Scene {
     /// Export ALL named scene parts and lightweight instances with explicit `GlbSceneOptions`
     /// (including opt-in `EXT_mesh_gpu_instancing` via the quantized `int4` packaging policy).
     pub fn export_scene_glb_bytes_with_options(&self, opts: GlbSceneOptions) -> Result<Vec<u8>, SceneError> {
-        let mut nodes: Vec<SceneExportNode<'_>> = Vec::with_capacity(
-            self.parts.len() + self.instances.values().map(Vec::len).sum::<usize>(),
-        );
-        for (name, entry) in &self.parts {
-            nodes.push(SceneExportNode {
-                name: name.as_str(),
-                group: self.part_groups.get(name).map(String::as_str),
-                mesh: &entry.mesh,
-                trs: Trs::IDENTITY,
-            });
-        }
-        for inst_list in self.instances.values() {
-            for inst in inst_list {
-                nodes.push(SceneExportNode {
-                    name: inst.name.as_str(),
-                    group: inst.group.as_deref(),
-                    mesh: &inst.mesh,
-                    trs: inst.trs,
-                });
-            }
-        }
+        let nodes: Vec<_> = self.placed_nodes().collect();
         crate::export::write_scene_glb_bytes_with_options(&nodes, self.unit, opts)
             .map_err(SceneError::OpFailed)
+    }
+
+    /// Iterate named parts followed by lightweight instances, including each world placement.
+    pub fn placed_nodes(&self) -> impl Iterator<Item = SceneExportNode<'_>> {
+        let parts = self.parts.iter().map(|(name, entry)| SceneExportNode {
+            name,
+            group: self.part_group(name),
+            mesh: &entry.mesh,
+            trs: Trs::IDENTITY,
+        });
+        let instances = self
+            .instances
+            .values()
+            .flatten()
+            .map(|inst| SceneExportNode {
+                name: &inst.name,
+                group: inst.group.as_deref(),
+                mesh: &inst.mesh,
+                trs: inst.trs,
+            });
+        parts.chain(instances)
+    }
+
+    /// Build a new scene of named meshes by mapping every placed vertex in world space.
+    /// Instances become independent parts. Groups and the selected named part are preserved.
+    pub fn map_world_vertices(&self, map: impl Fn(Vec3) -> Vec3) -> Self {
+        let mut out = Self::new();
+        // Coordinate changes preserve face counts. Open meshes must remain available for diagnostics.
+        out.strict_manifold = false;
+        out.max_faces_per_part = 0;
+        out.allow_fs_import = self.allow_fs_import;
+        out.fs_import_root = self.fs_import_root.clone();
+        out.max_statements = self.max_statements;
+        out.assets = self.assets.clone();
+        out.query_notes = self.query_notes.clone();
+        out.eval_warnings = self.eval_warnings.clone();
+        out.unit = self.unit;
+
+        for node in self.placed_nodes() {
+            let mut mesh = node.world_mesh().into_owned();
+            for point in &mut mesh.verts {
+                *point = map(*point);
+            }
+            // An instance's generated name can coincide with an existing named part.
+            let mut name = node.name.to_owned();
+            let mut suffix = 2;
+            while out.parts.contains_key(&name) {
+                name = format!("{}_{suffix}", node.name);
+                suffix += 1;
+            }
+            if let Some(group) = node.group {
+                out.part_groups.insert(name.clone(), group.to_owned());
+            }
+            out.set_part(name, mesh)
+                .expect("face budget and strict manifold checks are disabled");
+        }
+        if self.last_part_name().is_some() {
+            out.last_modified.clone_from(&self.last_modified);
+        }
+        out.strict_manifold = self.strict_manifold;
+        out.max_faces_per_part = self.max_faces_per_part;
+        out
     }
 
     /// Collect every named scene part and transformed lightweight instance for multi-object export.
@@ -484,17 +594,10 @@ impl Scene {
         if self.parts.is_empty() && self.instances.is_empty() {
             return Err(SceneError::EmptyScene);
         }
-        let mut out = Vec::with_capacity(self.parts.len() + self.total_instance_count());
-        for (name, entry) in &self.parts {
-            out.push((name.clone(), std::borrow::Cow::Borrowed(entry.mesh.as_ref())));
-        }
-        for inst_list in self.instances.values() {
-            for inst in inst_list {
-                let transformed = inst.trs.transform_mesh(&inst.mesh);
-                out.push((inst.name.clone(), std::borrow::Cow::Owned(transformed)));
-            }
-        }
-        Ok(out)
+        Ok(self
+            .placed_nodes()
+            .map(|node| (node.name.to_owned(), node.world_mesh()))
+            .collect())
     }
 
     /// Export ALL named scene parts and lightweight instances to in-memory bytes by extension
@@ -537,7 +640,7 @@ impl Scene {
                 .export_blueprint_svg_scene_string()
                 .map(String::into_bytes),
             other => Err(SceneError::OpFailed(format!(
-                "unsupported scene export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step, .blend, .png, .svg)"
+                "unsupported scene export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step, .stp, .png, .svg)"
             ))),
         }
     }
@@ -1254,16 +1357,12 @@ impl Scene {
     }
 
     pub fn export(&self, path: &Path, part_opt: Option<&str>) -> Result<MeshInvariants, SceneError> {
-        if let Some(p) = part_opt {
+        if let Some(p) = part_opt.or_else(|| self.last_part_name()) {
             let entry = self
                 .parts
                 .get(p)
                 .ok_or_else(|| SceneError::UnknownPart(p.to_string(), self.part_list_str()))?;
-            export_mesh_with_unit(&entry.mesh, path, self.unit).map_err(SceneError::OpFailed)?;
-            return Ok(entry.inv.clone());
-        }
-        if let Some(entry) = self.last_part_name().and_then(|last| self.parts.get(last)) {
-            export_mesh_with_unit(&entry.mesh, path, self.unit).map_err(SceneError::OpFailed)?;
+            export_mesh_with_name(&entry.mesh, path, self.unit, p).map_err(SceneError::OpFailed)?;
             return Ok(entry.inv.clone());
         }
         let mesh = self.merged_scene_mesh()?;
@@ -1328,7 +1427,7 @@ impl Scene {
             let part_changed = match prev.and_then(|pm| pm.get(name)) {
                 None => true,
                 Some(old) => {
-                    (inv.volume - old.volume).abs() > 1e-4
+                    observed_volume_delta(old.volume, inv.volume) != 0.0
                         || inv.faces != old.faces
                         || inv.verts != old.verts
                         || inv.components != old.components
@@ -1401,13 +1500,17 @@ impl Scene {
         if let Some(prev_map) = prev {
             for (name, cur) in &invs {
                 if let Some(old) = prev_map.get(name) {
-                    let dv = cur.volume - old.volume;
+                    let dv = observed_volume_delta(old.volume, cur.volume);
                     let df = cur.faces as i64 - old.faces as i64;
-                    if dv.abs() > 1e-4 || df != 0 {
-                        diff_parts.push(format!("{name}: vol {dv:+.3} -> {:.3} | F {df:+}", cur.volume));
+                    if dv != 0.0 || df != 0 {
+                        diff_parts.push(format!(
+                            "{name}: vol {:+} -> {} | F {df:+}",
+                            DisplayVolume(dv),
+                            DisplayVolume(cur.volume)
+                        ));
                     }
                 } else {
-                    diff_parts.push(format!("+{name} (vol={:.3})", cur.volume));
+                    diff_parts.push(format!("+{name} (vol={})", DisplayVolume(cur.volume)));
                 }
             }
             for old_name in prev_map.keys() {
@@ -1467,40 +1570,98 @@ impl Scene {
             lint_part_invariants(name, &entry.inv, total_parts, opts, &mut findings);
         }
 
-        // Pairwise assembly contact graph (bounded to <= 64 parts to keep lint < 5 ms).
-        let mut contacts: Vec<PartContact> = Vec::new();
-        if (2..=64).contains(&total_parts) {
-            let entries: Vec<(&String, &Arc<CachedPart>)> = self.parts.iter().collect();
-            for i in 0..entries.len() {
-                for j in (i + 1)..entries.len() {
-                    let (na, ea) = entries[i];
-                    let (nb, eb) = entries[j];
-                    let (kind, dist) = classify_contact(&ea.mesh, &eb.mesh, opts.grazing_ratio);
-                    if kind != ContactKind::Disjoint {
-                        contacts.push(PartContact {
-                            a: na.clone(),
-                            b: nb.clone(),
-                            kind,
-                            min_distance: dist,
-                        });
+        let mut entries = Vec::with_capacity(total_parts + self.total_instance_count());
+        for (name, part) in &self.parts {
+            entries.push(ContactMesh {
+                name,
+                source: &part.mesh,
+                transform: None,
+                bounds: Aabb {
+                    min: Vec3::from_array(part.inv.bbox_min),
+                    max: Vec3::from_array(part.inv.bbox_max),
+                },
+                transformed: Default::default(),
+            });
+        }
+        for instances in self.instances.values() {
+            let Some(first) = instances.first() else { continue };
+            let local = first.mesh.aabb();
+            for inst in instances {
+                let mut bounds = Aabb::empty();
+                for x in [local.min.x, local.max.x] {
+                    for y in [local.min.y, local.max.y] {
+                        for z in [local.min.z, local.max.z] {
+                            bounds.include(inst.trs.apply_point(Vec3::new(x, y, z)));
+                        }
                     }
-                    match kind {
-                        ContactKind::Intersecting => findings.push(LintFinding {
-                            severity: LintSeverity::Warn,
-                            code: "PART_INTERSECTION".into(),
-                            part: format!("{na}<->{nb}"),
-                            message: "parts volumetrically interpenetrate (add clearance or boolean-union)".into(),
-                        }),
-                        ContactKind::NearGap => findings.push(LintFinding {
-                            severity: LintSeverity::Warn,
-                            code: "GRAZING_GAP".into(),
-                            part: format!("{na}<->{nb}"),
-                            message: format!(
-                                "unintended micro-gap (min_dist={dist:.5}); seat flush with on()/align() or widen clearance"
-                            ),
-                        }),
-                        ContactKind::FlushContact | ContactKind::Disjoint => {}
-                    }
+                }
+                entries.push(ContactMesh {
+                    name: &inst.name,
+                    source: &inst.mesh,
+                    transform: (!inst.trs.is_identity()).then_some(inst.trs),
+                    bounds,
+                    transformed: Default::default(),
+                });
+            }
+        }
+        entries.sort_by(|a, b| a.bounds.min.x.total_cmp(&b.bounds.min.x));
+        let mut scene_bounds = Aabb::empty();
+        for entry in &entries {
+            scene_bounds.include(entry.bounds.min);
+            scene_bounds.include(entry.bounds.max);
+        }
+        let margin = opts.grazing_ratio * scene_bounds.size().len().max(1e-9);
+        let mut contacts = Vec::new();
+        // Preserve the previous maximum of 64 choose 2 comparisons on dense scenes.
+        let mut remaining = 2016;
+        'pairs: for (i, a) in entries.iter().enumerate() {
+            for b in &entries[i + 1..] {
+                if b.bounds.min.x > a.bounds.max.x + margin {
+                    break;
+                }
+                if remaining == 0 {
+                    findings.push(LintFinding {
+                        severity: LintSeverity::Warn,
+                        code: "CONTACT_CHECK_INCOMPLETE".into(),
+                        part: "scene".into(),
+                        message: "contact check reached its pair budget; some pairs were not checked".into(),
+                    });
+                    break 'pairs;
+                }
+                remaining -= 1;
+                if !a.bounds.overlaps(&b.bounds, margin) {
+                    continue;
+                }
+                let (na, nb) = if a.name <= b.name {
+                    (a.name, b.name)
+                } else {
+                    (b.name, a.name)
+                };
+                let (kind, dist) = classify_contact(a.mesh(), b.mesh(), opts.grazing_ratio);
+                if kind != ContactKind::Disjoint {
+                    contacts.push(PartContact {
+                        a: na.into(),
+                        b: nb.into(),
+                        kind,
+                        min_distance: dist,
+                    });
+                }
+                match kind {
+                    ContactKind::Intersecting => findings.push(LintFinding {
+                        severity: LintSeverity::Warn,
+                        code: "PART_INTERSECTION".into(),
+                        part: format!("{na}<->{nb}"),
+                        message: "parts volumetrically interpenetrate (add clearance or boolean-union)".into(),
+                    }),
+                    ContactKind::NearGap => findings.push(LintFinding {
+                        severity: LintSeverity::Warn,
+                        code: "GRAZING_GAP".into(),
+                        part: format!("{na}<->{nb}"),
+                        message: format!(
+                            "unintended micro-gap (min_dist={dist:.5}); seat flush with on()/align() or widen clearance"
+                        ),
+                    }),
+                    ContactKind::FlushContact | ContactKind::Disjoint => {}
                 }
             }
         }

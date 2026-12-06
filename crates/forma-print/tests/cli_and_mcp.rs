@@ -186,7 +186,7 @@ fn test_cli_check_formats_units_heatmap_and_exit_codes() {
     box_mm.translate(Vec3::new(0.0, 0.0, 10.0));
     for ext in ["stl", "obj", "glb"] {
         let p = dir.join(&format!("part.{ext}"));
-        std::fs::write(&p, export_mesh_bytes(&box_mm, ext).unwrap()).unwrap();
+        std::fs::write(&p, forma_core::export::export_mesh_bytes_with_unit(&box_mm, ext, forma_core::Unit::Millimeter).unwrap()).unwrap();
         let out = run_cli(&["check", p.to_str().unwrap(), "--unit", "auto", "--json"], None);
         assert_eq!(out.status.code(), Some(0), "failed on .{ext}");
     }
@@ -1344,4 +1344,107 @@ ENDSOLID cube
     assert_eq!(cobj_res.status.code(), Some(3));
     let cobj_json: Value = serde_json::from_slice(&cobj_res.stdout).unwrap();
     assert_eq!(cobj_json["checks"]["watertight"], json!("fail"));
+}
+
+fn export_fixture(script: &str, ext: &str, flags: &[&str]) -> (Value, Vec<u8>) {
+    let dir = TempDirGuard::new("print_export");
+    let path = dir.join(&format!("model.{ext}"));
+    let mut args = vec![
+        "export",
+        "-",
+        "--json",
+        "--out",
+        path.to_str().expect("UTF-8 fixture path"),
+    ];
+    args.extend_from_slice(flags);
+    let out = run_cli(&args, Some(script.as_bytes()));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (
+        serde_json::from_slice(&out.stdout).expect("CLI export summary"),
+        std::fs::read(path).expect("exported model"),
+    )
+}
+
+#[test]
+fn print_instances_survive_check_orientation_and_export() {
+    let pins = "_pin=box(2,2,2)\ninst(_pin,at=[(20,0,0),(40,0,0)],name=\"pin\")";
+    let assembly = format!("body=box(10,10,10)\n{pins}");
+    let check = run_cli(
+        &["check", "-", "--unit", "mm", "--json"],
+        Some(assembly.as_bytes()),
+    );
+    let report: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(report["stats"]["size_mm"], json!([46.0, 10.0, 10.0]));
+    for (script, count) in [(assembly.as_str(), 3), (pins, 2)] {
+        let (summary, bytes) =
+            export_fixture(script, "obj", &["--unit", "mm", "--scale", "2", "--orient"]);
+        assert_eq!(summary["parts"], count);
+        let mesh = forma_core::import::import_mesh_bytes_with_opts(&bytes, "obj", None).unwrap();
+        let mut dims = mesh.aabb().size().to_array();
+        dims.sort_by(f64::total_cmp);
+        assert!((dims[2] - if count == 3 { 92.0 } else { 44.0 }).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn print_auto_units_follow_the_script_and_glb_format() {
+    for (unit, width_mm) in [
+        ("mm", 10.0),
+        ("cm", 100.0),
+        ("in", 254.0),
+        ("ft", 3048.0),
+        ("um", 0.01),
+    ] {
+        let src = format!("units(\"{unit}\")\np=box(10,1,1)");
+        let (summary, bytes) = export_fixture(&src, "stl", &[]);
+        assert_eq!(summary["unit"]["source_unit"], unit);
+        let mesh = forma_core::import::import_mesh_bytes_with_opts(&bytes, "stl", None).unwrap();
+        assert!((mesh.aabb().size().x - width_mm).abs() < 1e-5);
+    }
+    let (overridden, _) = export_fixture(
+        "units(\"cm\")\np=box(10,1,1)",
+        "stl",
+        &["--unit", "mm", "--scale", "2"],
+    );
+    assert_eq!(overridden["size_mm"], json!([20.0, 2.0, 2.0]));
+    let glb = export_mesh_bytes(&make_box(3.0, 0.1, 0.1, 1), "glb").unwrap();
+    let check = run_cli(&["check", "-", "--json"], Some(&glb));
+    let report: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(report["stats"]["size_mm"][0], 3000.0);
+    assert_eq!(report["checks"]["build_volume"], "fail");
+}
+
+#[test]
+fn print_glb_uses_metres_for_vertices_and_placements() {
+    for (script, width_m) in [
+        ("p=box(0.01,0.01,0.01)", 0.01),
+        (
+            "a=box(0.01,0.01,0.01)\nb=box(0.01,0.01,0.01,at=(0.03,0,0))",
+            0.04,
+        ),
+    ] {
+        let (_, bytes) = export_fixture(script, "glb", &[]);
+        let mesh = forma_core::import::read_glb_bytes(&bytes).unwrap();
+        assert!((mesh.aabb().size().x - width_m).abs() < 1e-7);
+    }
+}
+
+#[test]
+fn print_step_keeps_cavities_and_disjoint_solids() {
+    for (script, plain, hollow) in [
+        ("p=box(4,4,4) | cut(box(2,2,2))", 0, 1),
+        ("p=box(1,1,1) | array(2,(3,0,0))", 2, 0),
+    ] {
+        let (_, bytes) = export_fixture(script, "step", &["--unit", "mm"]);
+        let step = String::from_utf8(bytes).unwrap();
+        assert!(step.contains("SI_UNIT(.MILLI.,.METRE.)"));
+        assert_eq!(step.matches("=CLOSED_SHELL(").count(), plain + 2 * hollow);
+        assert_eq!(step.matches("=MANIFOLD_SOLID_BREP(").count(), plain);
+        assert_eq!(step.matches("=BREP_WITH_VOIDS(").count(), hollow);
+        assert_eq!(step.matches("=ORIENTED_CLOSED_SHELL(").count(), hollow);
+    }
 }

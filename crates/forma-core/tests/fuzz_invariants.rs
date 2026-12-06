@@ -344,7 +344,7 @@ fn chain_primitive(s: &mut Scene, name: &str, rng: &mut Rng) -> Result<MeshInvar
     let op = s.next_op();
     let at = if rng.usize(4) == 0 { vec3(rng, -1.0, 1.0) } else { Vec3::ZERO };
     let axis = ['x', 'y', 'z', 'q'][rng.usize(4)];
-    let kind = rng.usize(10);
+    let kind = rng.usize(13);
     if std::env::var_os("FORMA_FUZZ_TRACE").is_some() {
         eprintln!("  primitive kind {kind} as '{name}'");
     }
@@ -392,6 +392,45 @@ fn chain_primitive(s: &mut Scene, name: &str, rng: &mut Rng) -> Result<MeshInvar
         8 => {
             return prim::make_pipe(val(rng, 0.5, 1.0), val(rng, 0.1, 0.45), val(rng, 0.3, 2.0), count(rng, &[8, 24]), op)
                 .and_then(|m| s.set_part(name, m).map_err(|e| e.to_string()));
+        }
+        9 => {
+            // Issue #258: exercise make_thread with sane + extreme arguments.
+            let r_min = val(rng, 0.2, 0.6);
+            let r_maj = r_min + val(rng, 0.04, 0.2);
+            return prim::make_thread(r_min, r_maj, val(rng, 0.1, 0.4), val(rng, 0.5, 4.0), count(rng, &[12, 24]), op)
+                .and_then(|m| s.set_part(name, m).map_err(|e| e.to_string()));
+        }
+        10 => {
+            // Issue #258: exercise make_sweep with sane + extreme 2D profiles and 3D paths.
+            let np = 3 + rng.usize(4);
+            let rad = val(rng, 0.05, 0.25);
+            let prof: Vec<(f64, f64)> = (0..np)
+                .map(|i| {
+                    let a = i as f64 / np as f64 * std::f64::consts::TAU;
+                    (rad * a.cos(), rad * a.sin())
+                })
+                .collect();
+            let npath = 2 + rng.usize(4);
+            let path: Vec<Vec3> = (0..npath)
+                .map(|i| Vec3::new(i as f64 * 0.6, val(rng, -0.3, 0.3), val(rng, -0.3, 0.3)))
+                .collect();
+            return prim::make_sweep(&prof, &path, rng.usize(5) == 0, op)
+                .and_then(|m| s.set_part(name, m).map_err(|e| e.to_string()));
+        }
+        11 => {
+            // Issue #258: exercise make_arc_tube with sane + extreme spans and radii.
+            return prim::make_arc_tube(
+                at,
+                val(rng, 0.4, 1.2),
+                val(rng, 0.4, 1.2),
+                val(rng, -45.0, 45.0),
+                val(rng, 90.0, 270.0),
+                val(rng, 0.05, 0.2),
+                count(rng, &[8, 16]),
+                count(rng, &[6, 12]),
+                op,
+            )
+            .and_then(|m| s.set_part(name, m).map_err(|e| e.to_string()));
         }
         _ => {
             if rng.usize(2) == 0 {
@@ -639,4 +678,165 @@ fn test_exports_are_byte_identical_across_runs_and_threads() {
             compare(r, &format!("{threads} concurrent threads"));
         }
     }
+}
+
+/// Issue #258: Fuzz the untrusted-input import parsers (`read_obj_bytes`, `read_stl_bytes`,
+/// `read_glb_bytes`) with structured-valid-mutated and purely random byte payloads.
+/// Every call must return either a clean `Err` or a finite mesh with in-bounds face indices,
+/// with zero panics and zero NaN/Inf coordinates.
+#[test]
+fn test_import_parsers_adversarial_fuzz_zero_panics_zero_nans() {
+    use forma_core::export::export_mesh_bytes;
+    use forma_core::import::{read_glb_bytes, read_obj_bytes, read_stl_bytes};
+    use forma_core::primitives::make_box;
+
+    let seed_mesh = make_box(2.0, 1.5, 1.0, 1);
+    let valid_obj = export_mesh_bytes(&seed_mesh, "obj").expect("seed obj");
+    let valid_stl = export_mesh_bytes(&seed_mesh, "stl").expect("seed stl");
+    let valid_glb = export_mesh_bytes(&seed_mesh, "glb").expect("seed glb");
+
+    let mut rng = Rng(0x2580_F022_CAFE_1234);
+
+    let assert_mesh_safe = |label: &str, res: Result<forma_core::PolyMesh, String>| {
+        if let Ok(m) = res {
+            assert!(
+                m.verts.iter().all(|v| v.is_finite()),
+                "{label}: imported mesh contains non-finite vertex"
+            );
+            for f in &m.faces {
+                for &vi in &f.verts {
+                    assert!(
+                        vi < m.verts.len(),
+                        "{label}: out-of-bounds vertex index {vi} >= {}",
+                        m.verts.len()
+                    );
+                }
+            }
+        }
+    };
+
+    let mutate = |base: &[u8], rng: &mut Rng| -> Vec<u8> {
+        let mut buf = base.to_vec();
+        match rng.usize(5) {
+            0 => {
+                // Truncate at a random byte offset.
+                let cut = rng.usize(buf.len().max(1));
+                buf.truncate(cut);
+            }
+            1 => {
+                // Flip 1..8 random bytes.
+                let flips = 1 + rng.usize(8);
+                for _ in 0..flips {
+                    if !buf.is_empty() {
+                        let idx = rng.usize(buf.len());
+                        buf[idx] ^= 1u8 << (rng.usize(8) as u32);
+                    }
+                }
+            }
+            2 => {
+                // Overwrite a 4-byte span with extreme/crafted u32 values (0, u32::MAX, NaN float bits).
+                if buf.len() >= 4 {
+                    let off = rng.usize(buf.len() - 3);
+                    let pat = [0u32, 1, u32::MAX, 0x7FC0_0000, 0x7F80_0000, 0x4000_0000][rng.usize(6)];
+                    buf[off..off + 4].copy_from_slice(&pat.to_le_bytes());
+                }
+            }
+            3 => {
+                // Splice/duplicate a random slice.
+                if !buf.is_empty() {
+                    let a = rng.usize(buf.len());
+                    let b = (a + 1 + rng.usize(32)).min(buf.len());
+                    let chunk = buf[a..b].to_vec();
+                    buf.extend_from_slice(&chunk);
+                }
+            }
+            _ => {
+                // Pure random bytes (0..512 B).
+                let len = rng.usize(512);
+                buf = (0..len).map(|_| (rng.next_u64() & 0xFF) as u8).collect();
+            }
+        }
+        buf
+    };
+
+    // Edge cases: empty, whitespace, NaN/Inf text, crafted huge headers.
+    for edge in [
+        &b""[..],
+        b"v NaN 0 0\nv 1 inf 0\nv 0 0 -inf\nf 1 2 3\n",
+        b"solid x\nfacet normal 0 0 1\nouter loop\nvertex NaN 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid x\n",
+        b"glTF\x02\x00\x00\x00\xff\xff\xff\xff",
+    ] {
+        assert_mesh_safe("obj_edge", read_obj_bytes(edge));
+        assert_mesh_safe("stl_edge", read_stl_bytes(edge));
+        assert_mesh_safe("glb_edge", read_glb_bytes(edge));
+    }
+
+    for iter in 0..400 {
+        let obj_buf = mutate(&valid_obj, &mut rng);
+        assert_mesh_safe(&format!("obj_{iter}"), read_obj_bytes(&obj_buf));
+
+        let stl_buf = mutate(&valid_stl, &mut rng);
+        assert_mesh_safe(&format!("stl_{iter}"), read_stl_bytes(&stl_buf));
+
+        let glb_buf = mutate(&valid_glb, &mut rng);
+        assert_mesh_safe(&format!("glb_{iter}"), read_glb_bytes(&glb_buf));
+    }
+}
+
+/// Regression test for #245: `bevel("vertical", w)` on boolean unions must bevel isolated
+/// vertical edges cleanly (watertight, manifold, reduced volume) instead of silently returning
+/// the input unchanged.
+#[test]
+fn test_issue_245_bevel_vertical_on_boolean_union_produces_bevel_strips() {
+    use forma_core::boolean::boolean_op;
+    use forma_core::ops::bevel_edges_with_warning;
+    use forma_core::primitives::make_box;
+
+    let a1 = make_box(1.0, 1.0, 1.0, 1);
+    let mut b1 = make_box(1.0, 1.0, 1.0, 2);
+    b1.translate(Vec3::new(0.5, 0.0, 0.5));
+    let u1 = boolean_op(&a1, &b1, BoolOp::Union, None, 3).expect("union 1");
+    let v_before = MeshInvariants::compute(&u1).volume;
+    let (bev1, _) = bevel_edges_with_warning(&u1, &EdgeSelector::Vertical, 0.05, 1, 4).expect("bevel union 1");
+    let inv1 = MeshInvariants::compute(&bev1);
+    assert!(inv1.is_valid_solid(), "union 1 bevel must stay watertight: {inv1:?}");
+    assert!(inv1.volume < v_before - 1e-4, "bevel must remove corner material ({} vs {})", inv1.volume, v_before);
+    assert!(
+        bev1.faces.iter().any(|f| f.has_tag("bevel")),
+        "bevel must emit bevel strip faces"
+    );
+
+    let a2 = make_box(2.0, 2.0, 2.0, 5);
+    let mut b2 = make_box(1.0, 1.0, 1.0, 6);
+    b2.translate(Vec3::new(0.0, 0.0, 1.5));
+    let u2 = boolean_op(&a2, &b2, BoolOp::Union, None, 7).expect("union 2");
+    let v2_before = MeshInvariants::compute(&u2).volume;
+    let (bev2, _) = bevel_edges_with_warning(&u2, &EdgeSelector::Vertical, 0.05, 1, 8).expect("bevel union 2");
+    let inv2 = MeshInvariants::compute(&bev2);
+    assert!(inv2.is_valid_solid(), "union 2 bevel must stay watertight: {inv2:?}");
+    assert!(inv2.volume < v2_before - 1e-4, "bevel must remove corner material ({} vs {})", inv2.volume, v2_before);
+}
+
+/// Regression test for #172: `assign_material` must honor aggregate FaceSelectors (`"sides"`,
+/// `"all"`, `"top"`, etc.) in addition to literal face tags.
+#[test]
+fn test_issue_172_assign_material_honors_sides_and_all_selectors() {
+    use forma_core::mesh::Material;
+    use forma_core::primitives::make_box;
+
+    let base = Material { name: "base".into(), color: [0.1, 0.2, 0.3, 1.0], ..Material::default() };
+    let accent = Material { name: "accent".into(), color: [0.9, 0.2, 0.1, 1.0], ..Material::default() };
+
+    let mut m_sides = make_box(20.0, 14.0, 8.0, 1);
+    m_sides.assign_material(base.clone(), None);
+    m_sides.assign_material(accent.clone(), Some("sides"));
+    let accent_id = m_sides.materials.iter().position(|m| m.name == "accent").expect("accent mat") as u16;
+    let accent_faces = m_sides.faces.iter().filter(|f| f.mat_id == accent_id).count();
+    assert_eq!(accent_faces, 4, "sides selector must paint all 4 side quads of a box");
+
+    let mut m_all = make_box(20.0, 14.0, 8.0, 2);
+    m_all.assign_material(base, None);
+    m_all.assign_material(accent, Some("all"));
+    let accent_id_all = m_all.materials.iter().position(|m| m.name == "accent").expect("accent mat") as u16;
+    assert!(m_all.faces.iter().all(|f| f.mat_id == accent_id_all), "all selector must paint all 6 faces");
 }

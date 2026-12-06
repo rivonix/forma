@@ -207,8 +207,10 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
     return [`OK drew engineering blueprint '${p}' [${ms.toFixed(2)}ms]`, null];
   }
   const inv = session.invariants(part);
+  const volume = Number(inv.volume);
+  const volumeText = volume > 0 && volume < 0.001 ? volume.toExponential(2) : volume.toFixed(3);
   return [
-    `OK exported '${p}' V=${inv.verts} F=${inv.faces} WT=${inv.watertight ? "ok" : "BAD"} NM=${inv.non_manifold_edges} vol=${Number(inv.volume).toFixed(3)}`,
+    `OK exported '${p}' V=${inv.verts} F=${inv.faces} WT=${inv.watertight ? "ok" : "BAD"} NM=${inv.non_manifold_edges} vol=${volumeText}`,
     null,
   ];
 }

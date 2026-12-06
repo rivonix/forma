@@ -3,6 +3,7 @@
 //! - Non-linear deformers: `deform_simple` (bend, twist, taper), `deform_curve`, `deform_lattice`
 //!   with automatic edge pre-subdivision so coarse primitives deform smoothly!
 
+use crate::analytic::SurfaceRef;
 use crate::math::Vec3;
 use crate::mesh::{edge_key, PolyMesh};
 use smallvec::{smallvec, SmallVec};
@@ -170,6 +171,28 @@ pub fn solidify_mesh(
     out.smooth_angle_deg = mesh.smooth_angle_deg;
     out.weighted_normals = mesh.weighted_normals;
 
+    // Precompute exact offset analytic surfaces for outer (`outer_fac`) and inner (`inner_fac`) shells.
+    let mut outer_surf_map: Vec<Option<u32>> = vec![None; mesh.surfaces.len()];
+    let mut inner_surf_map: Vec<Option<u32>> = vec![None; mesh.surfaces.len()];
+    let mut outer_surf_neg_map: Vec<Option<u32>> = vec![None; mesh.surfaces.len()];
+    let mut inner_surf_neg_map: Vec<Option<u32>> = vec![None; mesh.surfaces.len()];
+    if !mesh.surfaces.is_empty() {
+        for (idx, s) in mesh.surfaces.iter().enumerate() {
+            if let Some(os) = s.offset(thickness * outer_fac) {
+                outer_surf_map[idx] = Some(out.add_surface(os));
+            }
+            if let Some(is) = s.offset(thickness * inner_fac) {
+                inner_surf_map[idx] = Some(out.add_surface(is));
+            }
+            if let Some(os_n) = s.offset(-thickness * outer_fac) {
+                outer_surf_neg_map[idx] = Some(out.add_surface(os_n));
+            }
+            if let Some(is_n) = s.offset(-thickness * inner_fac) {
+                inner_surf_neg_map[idx] = Some(out.add_surface(is_n));
+            }
+        }
+    }
+
     let mut outer_map: Vec<Option<usize>> = vec![None; nv];
     let mut inner_map: Vec<Option<usize>> = vec![None; nv];
 
@@ -200,11 +223,31 @@ pub fn solidify_mesh(
         let ofi = out.add_face(ov, op_id, Some("outer"));
         out.faces[ofi].mat_id = f.mat_id;
         for t in &f.tags { out.faces[ofi].add_tag(t.clone()); }
+        if let Some(sr) = f.surface {
+            let oid = if sr.same_sense {
+                outer_surf_map.get(sr.id as usize).copied().flatten()
+            } else {
+                outer_surf_neg_map.get(sr.id as usize).copied().flatten()
+            };
+            if let Some(id) = oid {
+                out.faces[ofi].surface = Some(SurfaceRef::new(id, sr.same_sense));
+            }
+        }
 
         // Inner shell face (reversed winding)
         iv.reverse();
         let ifi = out.add_face(iv, op_id, Some("cavity"));
         out.faces[ifi].mat_id = f.mat_id;
+        if let Some(sr) = f.surface {
+            let iid = if sr.same_sense {
+                inner_surf_map.get(sr.id as usize).copied().flatten()
+            } else {
+                inner_surf_neg_map.get(sr.id as usize).copied().flatten()
+            };
+            if let Some(id) = iid {
+                out.faces[ifi].surface = Some(SurfaceRef::new(id, !sr.same_sense));
+            }
+        }
 
         // Guard against excessive thickness folding/inverting outer or inner offset faces
         let orig_n = mesh.face_normal(fi);
@@ -806,6 +849,14 @@ fn solidify_trimmed_z_caps(
     Some(out)
 }
 
+/// x, y or z in either case, as mirror and align take it. Any other letter used to mean z.
+fn check_axis(axis: char) -> Result<(), String> {
+    match axis.to_ascii_lowercase() {
+        'x' | 'y' | 'z' => Ok(()),
+        _ => Err(format!("invalid deform axis '{axis}' (use x, y, z)")),
+    }
+}
+
 /// Non-linear Simple Deform modifiers (`bend`, `twist`, `taper`) matching Blender's SimpleDeform math.
 pub fn deform_simple(
     mesh: &PolyMesh,
@@ -816,6 +867,7 @@ pub fn deform_simple(
     subdivs: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    check_axis(axis)?;
     if mesh.faces.is_empty() {
         return Err("deform: empty mesh".into());
     }
@@ -922,6 +974,7 @@ pub fn deform_curve(
     axis: char,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    check_axis(axis)?;
     if path.len() < 2 {
         return Err("deform_curve requires at least 2 path points".into());
     }

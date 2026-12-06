@@ -33,10 +33,12 @@ pub use units::{
     resolve_unit_scale, scale_mesh_to_mm, scale_scene_to_mm, scene_aabb, UnitMode, UnitScale,
 };
 
-use forma_core::export::export_mesh_bytes;
+use forma_core::export::{
+    export_mesh_bytes, write_glb_bytes_with_unit, write_scene_glb_bytes_with_options,
+};
 use forma_core::import::import_mesh_bytes_with_opts;
 use forma_core::math::{Aabb, Vec3};
-use forma_core::{PolyMesh, Scene};
+use forma_core::{PolyMesh, Scene, Unit};
 use forma_lang::{eval_script, Dialect};
 use std::io::Read;
 use std::path::Path;
@@ -70,10 +72,6 @@ pub enum PrintError {
 pub type Result<T> = std::result::Result<T, PrintError>;
 
 #[derive(Debug, Clone)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "public API enum with two distinct input representations; boxing would be a breaking change"
-)]
 pub enum LoadedGeometry {
     Mesh(PolyMesh),
     Scene(Scene),
@@ -83,6 +81,8 @@ pub enum LoadedGeometry {
 pub struct LoadedInput {
     pub source_label: String,
     pub is_forma_source: bool,
+    /// Physical coordinate unit for imported meshes, when supplied by the format.
+    pub mesh_unit: Option<Unit>,
     pub geometry: LoadedGeometry,
 }
 
@@ -104,42 +104,6 @@ fn apply_mat3(r: &[[f64; 3]; 3], v: Vec3) -> Vec3 {
         r[1][0] * v.x + r[1][1] * v.y + r[1][2] * v.z,
         r[2][0] * v.x + r[2][1] * v.y + r[2][2] * v.z,
     )
-}
-
-fn transform_mesh_rigid(mesh: &PolyMesh, rot: &[[f64; 3]; 3], shift: Vec3) -> PolyMesh {
-    let mut out = mesh.clone();
-    for v in &mut out.verts {
-        *v = apply_mat3(rot, *v) + shift;
-    }
-    out
-}
-
-fn transform_scene_rigid(scene: &Scene, rot: &[[f64; 3]; 3], shift: Vec3) -> Scene {
-    let mut out = Scene::new();
-    out.strict_manifold = false;
-    out.allow_fs_import = scene.allow_fs_import;
-    out.max_faces_per_part = scene.max_faces_per_part;
-    out.max_statements = scene.max_statements;
-    out.assets = scene.assets.clone();
-    out.query_notes = scene.query_notes.clone();
-    out.eval_warnings = scene.eval_warnings.clone();
-
-    let last = scene.last_part_name().map(str::to_string);
-    for name in scene.part_names() {
-        if Some(&name) == last.as_ref() {
-            continue;
-        }
-        if let Ok(part) = scene.get_part(&name) {
-            let _ = out.set_part(name, transform_mesh_rigid(part, rot, shift));
-        }
-    }
-    if let Some(last_name) = last {
-        if let Ok(part) = scene.get_part(&last_name) {
-            let _ = out.set_part(last_name, transform_mesh_rigid(part, rot, shift));
-        }
-    }
-    out.strict_manifold = scene.strict_manifold;
-    out
 }
 
 fn compute_orient_shift(
@@ -186,7 +150,7 @@ impl LoadedInput {
     pub fn part_count(&self) -> usize {
         match &self.geometry {
             LoadedGeometry::Mesh(_) => 1,
-            LoadedGeometry::Scene(s) => s.part_names().len(),
+            LoadedGeometry::Scene(s) => s.placed_nodes().count(),
         }
     }
 
@@ -202,7 +166,12 @@ impl LoadedInput {
                 )));
             }
         }
-        let mut unit = resolve_unit_scale(mode, None, self.is_forma_source, &self.aabb())?;
+        let source_unit = match &self.geometry {
+            LoadedGeometry::Scene(scene) => Some(scene.unit),
+            LoadedGeometry::Mesh(_) => self.mesh_unit,
+        };
+        let bb = self.aabb();
+        let mut unit = units::resolve_input_unit(mode, None, source_unit, &bb)?;
         if let Some(mult) = scale_multiplier {
             let combined = unit.scale_to_mm * mult;
             if !combined.is_finite() || combined <= 0.0 {
@@ -210,7 +179,6 @@ impl LoadedInput {
                     "combined unit scale must be finite and > 0, got {combined}"
                 )));
             }
-            let bb = self.aabb();
             let is_empty_sentinel = bb.min == Vec3::splat(f64::INFINITY)
                 && bb.max == Vec3::splat(f64::NEG_INFINITY);
             if !is_empty_sentinel
@@ -238,6 +206,7 @@ impl LoadedInput {
         Self {
             source_label: self.source_label.clone(),
             is_forma_source: self.is_forma_source,
+            mesh_unit: Some(Unit::Millimeter),
             geometry,
         }
     }
@@ -251,10 +220,8 @@ impl LoadedInput {
         let scaled = self.scaled_to_mm(scale_to_mm);
         let all_finite = match &scaled.geometry {
             LoadedGeometry::Mesh(m) => m.verts.iter().all(|v| v.is_finite()),
-            LoadedGeometry::Scene(s) => s.part_names().into_iter().all(|name| {
-                s.get_part(&name)
-                    .map(|p| p.verts.iter().all(|v| v.is_finite()))
-                    .unwrap_or(true)
+            LoadedGeometry::Scene(s) => s.placed_nodes().all(|node| {
+                node.world_mesh().verts.iter().all(|v| v.is_finite())
             }),
         };
         if !all_finite {
@@ -318,6 +285,7 @@ impl LoadedInput {
                 let oriented = LoadedInput {
                     source_label: self.source_label.clone(),
                     is_forma_source: self.is_forma_source,
+                    mesh_unit: Some(Unit::Millimeter),
                     geometry: LoadedGeometry::Mesh(res.mesh.clone()),
                 };
                 Ok((oriented, res))
@@ -326,13 +294,16 @@ impl LoadedInput {
                 let merged = merge_scene_for_heatmap(s);
                 let mut res = auto_orient(&merged, printer, material, opts)?;
                 let shift = compute_orient_shift(&merged, &res.best.rotation_matrix, printer, opts);
-                let oriented_scene = transform_scene_rigid(s, &res.best.rotation_matrix, shift);
+                let oriented_scene = s.map_world_vertices(|point| {
+                    apply_mat3(&res.best.rotation_matrix, point) + shift
+                });
                 if oriented_scene.part_names().len() >= 2 {
                     res.report = audit_scene(&oriented_scene, printer, material, opts);
                 }
                 let oriented = LoadedInput {
                     source_label: self.source_label.clone(),
                     is_forma_source: self.is_forma_source,
+                    mesh_unit: Some(Unit::Millimeter),
                     geometry: LoadedGeometry::Scene(oriented_scene),
                 };
                 Ok((oriented, res))
@@ -354,10 +325,13 @@ impl LoadedInput {
             "step" | "stp" => export_step_mm_bytes(&self.to_merged_mesh()),
             "stl" | "obj" => export_mesh_bytes(&self.to_merged_mesh(), &ext_low).map_err(PrintError::Export),
             "glb" => match &self.geometry {
-                LoadedGeometry::Scene(s) if s.part_names().len() > 1 => {
-                    Ok(s.export_scene_glb_bytes(true)?)
+                LoadedGeometry::Scene(s) if s.placed_nodes().nth(1).is_some() => {
+                    let nodes: Vec<_> = s.placed_nodes().collect();
+                    write_scene_glb_bytes_with_options(&nodes, Unit::Millimeter, Default::default())
+                        .map_err(PrintError::Export)
                 }
-                _ => export_mesh_bytes(&self.to_merged_mesh(), "glb").map_err(PrintError::Export),
+                _ => write_glb_bytes_with_unit(&self.to_merged_mesh(), true, Unit::Millimeter)
+                    .map_err(PrintError::Export),
             },
             "" => Err(PrintError::Export(
                 "unsupported output format '<none>' (supported: .3mf, .step, .stl, .obj, .glb)"
@@ -374,7 +348,7 @@ pub fn load_forma_script(src: &str, label: &str) -> Result<LoadedInput> {
     let mut scene = Scene::new();
     scene.strict_manifold = false;
     eval_script(&mut scene, Dialect::Pipe, src).map_err(PrintError::Lang)?;
-    if scene.part_names().is_empty() {
+    if scene.placed_nodes().next().is_none() {
         return Err(PrintError::InvalidMesh(
             "forma script produced no parts".into(),
         ));
@@ -382,6 +356,7 @@ pub fn load_forma_script(src: &str, label: &str) -> Result<LoadedInput> {
     Ok(LoadedInput {
         source_label: label.into(),
         is_forma_source: true,
+        mesh_unit: None,
         geometry: LoadedGeometry::Scene(scene),
     })
 }
@@ -695,6 +670,7 @@ pub fn load_mesh_bytes(bytes: &[u8], ext: &str, label: &str) -> Result<LoadedInp
     Ok(LoadedInput {
         source_label: label.into(),
         is_forma_source: false,
+        mesh_unit: (ext_low == "glb").then_some(Unit::Meter),
         geometry: LoadedGeometry::Mesh(mesh),
     })
 }
@@ -968,6 +944,7 @@ mod tests {
         let loaded = LoadedInput {
             source_label: "huge".into(),
             is_forma_source: false,
+            mesh_unit: None,
             geometry: LoadedGeometry::Mesh(m),
         };
         assert!(matches!(

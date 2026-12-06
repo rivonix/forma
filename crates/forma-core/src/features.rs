@@ -4,6 +4,7 @@
 //! `.glb`, `.obj`, and `.stl` meshes) so AI agents can query mounting planes, cylindrical
 //! bores/bosses, symmetry, and wall thickness without blind coordinate guesswork.
 
+use crate::analytic::AnalyticSurface;
 use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
 use crate::units::Unit;
@@ -464,11 +465,166 @@ fn segment_coplanar_patches(
     (patches, patch_of_face)
 }
 
+fn detect_analytic_cylinders(
+    mesh: &PolyMesh,
+    patch_of_face: &[Option<usize>],
+    face_valid: &[bool],
+    face_c: &[Vec3],
+    diag: f64,
+    claimed: &mut [bool],
+) -> Vec<CylindricalFeature> {
+    if mesh.surfaces.is_empty() {
+        return Vec::new();
+    }
+    let merge_tol = (1e-4 * diag).max(1e-7);
+
+    // Group faces by canonical oriented analytic cylinder (merges CSG-split pieces of the same bore/boss).
+    struct AnalyticCylGroup {
+        surf: AnalyticSurface,
+        same_sense: bool,
+        faces: Vec<usize>,
+    }
+    let mut groups: Vec<AnalyticCylGroup> = Vec::new();
+
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        if !face_valid[fi] {
+            continue;
+        }
+        let Some(sr) = f.surface else { continue };
+        let Some(&surf) = mesh.surfaces.get(sr.id as usize) else {
+            continue;
+        };
+        if !matches!(surf, AnalyticSurface::Cylinder { .. }) || !surf.is_valid() {
+            continue;
+        }
+        if let Some(g) = groups.iter_mut().find(|g| {
+            g.surf
+                .same_oriented_quadric(g.same_sense, &surf, sr.same_sense, merge_tol)
+        }) {
+            g.faces.push(fi);
+        } else {
+            groups.push(AnalyticCylGroup {
+                surf,
+                same_sense: sr.same_sense,
+                faces: vec![fi],
+            });
+        }
+    }
+
+    let mut out = Vec::new();
+    for g in groups {
+        let AnalyticSurface::Cylinder {
+            origin,
+            axis: raw_axis,
+            radius,
+            ..
+        } = g.surf
+        else {
+            continue;
+        };
+        if !radius.is_finite() || radius <= 1e-5 * diag || radius > 100.0 * diag {
+            continue;
+        }
+        let axis = canonical_axis(raw_axis);
+        let ref_v = if axis.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let u = ref_v.cross(axis).normalized();
+        let v = axis.cross(u);
+
+        let mut vert_ids: Vec<usize> = Vec::new();
+        for &fi in &g.faces {
+            vert_ids.extend_from_slice(&mesh.faces[fi].verts);
+        }
+        vert_ids.sort_unstable();
+        vert_ids.dedup();
+        if vert_ids.len() < 6 {
+            continue;
+        }
+
+        // Verify vertices still conform to the analytic cylinder (guards against deformed meshes).
+        let max_tol = (0.04 * radius).max(1e-4 * diag);
+        let mut t_min = f64::INFINITY;
+        let mut t_max = f64::NEG_INFINITY;
+        let mut valid_geom = true;
+        for &vi in &vert_ids {
+            let p = mesh.verts[vi];
+            let d = p - origin;
+            let t = p.dot(axis);
+            let radial = (d - axis * d.dot(axis)).len();
+            if (radial - radius).abs() > max_tol {
+                valid_geom = false;
+                break;
+            }
+            t_min = t_min.min(t);
+            t_max = t_max.max(t);
+        }
+        let height = t_max - t_min;
+        if !valid_geom || !height.is_finite() || height <= 1e-5 * diag {
+            continue;
+        }
+
+        // Compute angular sweep around the exact cylinder axis from face centroids.
+        let mut angles: Vec<f64> = g
+            .faces
+            .iter()
+            .map(|&fi| {
+                let d = face_c[fi] - origin;
+                d.dot(v).atan2(d.dot(u))
+            })
+            .collect();
+        angles.sort_by(|a, b| a.total_cmp(b));
+        let mut gaps: Vec<f64> = Vec::with_capacity(angles.len());
+        for i in 0..angles.len() {
+            let gap = if i + 1 < angles.len() {
+                angles[i + 1] - angles[i]
+            } else {
+                std::f64::consts::TAU + angles[0] - angles[i]
+            };
+            gaps.push(gap.max(0.0));
+        }
+        gaps.sort_by(|a, b| a.total_cmp(b));
+        let max_gap = *gaps.last().unwrap_or(&std::f64::consts::TAU);
+        let med_gap = gaps[gaps.len() / 2];
+        let is_full_ring = max_gap <= 52.0_f64.to_radians() && max_gap <= (1.6 * med_gap).max(1e-6);
+        let arc_deg = if is_full_ring {
+            360.0
+        } else {
+            (360.0 - max_gap.to_degrees() + med_gap.to_degrees()).clamp(0.0, 360.0)
+        };
+        if arc_deg < 175.0 {
+            continue;
+        }
+
+        let t_mid = 0.5 * (t_min + t_max);
+        let center_3d = origin + axis * (t_mid - origin.dot(axis));
+        let kind = if g.same_sense { "boss" } else { "bore" }.to_string();
+
+        for &fi in &g.faces {
+            if let Some(pid) = patch_of_face[fi] {
+                claimed[pid] = true;
+            }
+        }
+        out.push(CylindricalFeature {
+            kind,
+            axis_label: axis_label(axis),
+            axis: axis.to_array(),
+            center: center_3d.to_array(),
+            radius,
+            diameter: 2.0 * radius,
+            height,
+            arc_deg,
+            face_count: g.faces.len(),
+        });
+    }
+    out
+}
+
 fn detect_cylinders(
     mesh: &PolyMesh,
     patches: &[CoplanarPatch],
     patch_of_face: &[Option<usize>],
     face_adj: &[Vec<usize>],
+    face_valid: &[bool],
+    face_c: &[Vec3],
     diag: f64,
 ) -> (Vec<CylindricalFeature>, Vec<bool>) {
     let np = patches.len();
@@ -490,7 +646,8 @@ fn detect_cylinders(
     let min_cos = 50.0_f64.to_radians().cos();
     let max_cos = 1.5_f64.to_radians().cos();
     let mut claimed = vec![false; np];
-    let mut cylinders = Vec::new();
+    let mut cylinders =
+        detect_analytic_cylinders(mesh, patch_of_face, face_valid, face_c, diag, &mut claimed);
 
     for p0 in 0..np {
         if claimed[p0] {
@@ -1164,7 +1321,8 @@ pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
 
     let face_adj = build_face_adjacency(mesh, &face_valid);
     let (patches, patch_of_face) = segment_coplanar_patches(mesh, &face_n, &face_a, &face_c, &face_adj, diag);
-    let (cylinders, claimed_by_cyl) = detect_cylinders(mesh, &patches, &patch_of_face, &face_adj, diag);
+    let (cylinders, claimed_by_cyl) =
+        detect_cylinders(mesh, &patches, &patch_of_face, &face_adj, &face_valid, &face_c, diag);
 
     let area_floor = (total_area * 1e-5).max(1e-10);
     let mut planes: Vec<PlanarRegion> = patches
@@ -1173,10 +1331,13 @@ pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
         .filter(|&(pid, p)| !claimed_by_cyl[pid] && p.area >= area_floor)
         .map(|(_, p)| {
             let psize = p.bbox.size();
+            // Prefer exact analytic plane normal & offset when all faces share one validated Plane.
+            let (normal, offset) = exact_analytic_plane(mesh, p, diag)
+                .unwrap_or_else(|| (p.normal, p.normal.dot(p.centroid)));
             PlanarRegion {
-                orientation: orient_label(p.normal),
-                normal: p.normal.to_array(),
-                offset: p.normal.dot(p.centroid),
+                orientation: orient_label(normal),
+                normal: normal.to_array(),
+                offset,
                 area: p.area,
                 centroid: p.centroid.to_array(),
                 bbox_min: p.bbox.min.to_array(),
@@ -1209,4 +1370,35 @@ pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
         planes,
         cylinders,
     }
+}
+
+fn exact_analytic_plane(mesh: &PolyMesh, patch: &CoplanarPatch, diag: f64) -> Option<(Vec3, f64)> {
+    if mesh.surfaces.is_empty() || patch.faces.is_empty() {
+        return None;
+    }
+    let first_sr = mesh.faces[patch.faces[0]].surface?;
+    let first_surf = *mesh.surfaces.get(first_sr.id as usize)?;
+    let AnalyticSurface::Plane { origin, .. } = first_surf else {
+        return None;
+    };
+    let tol = (1e-4 * diag).max(1e-7);
+    let n = first_surf.oriented_normal(origin, first_sr.same_sense);
+    if n.dot(patch.normal) < 0.999 {
+        return None;
+    }
+    for &fi in &patch.faces {
+        let sr = mesh.faces[fi].surface?;
+        let s = *mesh.surfaces.get(sr.id as usize)?;
+        if !first_surf.same_oriented_plane(first_sr.same_sense, &s, sr.same_sense, tol) {
+            return None;
+        }
+        if mesh.faces[fi]
+            .verts
+            .iter()
+            .any(|&vi| (mesh.verts[vi] - origin).dot(n).abs() > tol)
+        {
+            return None;
+        }
+    }
+    Some((n, n.dot(origin)))
 }

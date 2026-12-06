@@ -574,3 +574,36 @@ inst(_stud,
     assert!(forma_lang::SPEC_PIPE.contains("group(path)"));
     assert!(forma_lang::SPEC_PIPE.contains("inst(p,at=,rot=,group=)"));
 }
+
+#[test]
+fn gpu_batch_round_trip_preserves_each_world_space_box() {
+    use forma_core::{import::read_glb_parts, instancing::GlbSceneOptions};
+    let (scene, _) = eval_strict(
+        r#"
+        _box = box(1, 2, 3)
+        inst(_box, at=[(4*i, i, -i) for i in range(64)], rot=(20,30,40), scale=(1,2,3), name="box")
+    "#,
+    );
+    let bounds = |options| {
+        let bytes = scene.export_scene_glb_bytes_with_options(options).unwrap();
+        if options.gpu_instancing {
+            assert!(bytes.windows(23).any(|w| w == b"EXT_mesh_gpu_instancing"));
+        }
+        let merged = forma_core::import::read_glb_bytes(&bytes).unwrap();
+        assert_eq!(forma_core::MeshInvariants::compute(&merged).components, 64);
+        let mut boxes: Vec<_> = read_glb_parts(&bytes, None)
+            .unwrap()
+            .into_iter()
+            .map(|(_, m)| m.aabb())
+            .collect();
+        boxes.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        assert_eq!(boxes.len(), 64);
+        boxes
+    };
+    for (actual, expected) in bounds(GlbSceneOptions::realtime())
+        .iter()
+        .zip(bounds(GlbSceneOptions::default()))
+    {
+        assert!((actual.min - expected.min).len() < 1e-5 && (actual.max - expected.max).len() < 1e-5);
+    }
+}

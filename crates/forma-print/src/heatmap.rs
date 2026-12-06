@@ -85,15 +85,13 @@ pub fn build_heatmap_mesh(mesh: &PolyMesh, face_severities: &[FaceSeverity]) -> 
     out
 }
 
-/// Merge all parts of `scene` in deterministic `scene.part_names()` order using
+/// Merge all parts of `scene` and placed instances in deterministic scene order using
 /// `PolyMesh::append_mesh`, matching [`crate::dfm::audit_scene`]'s face order.
 /// (Unlike `Scene::merged_mesh(None)`, which only returns the last part.)
 pub fn merge_scene_for_heatmap(scene: &Scene) -> PolyMesh {
     let mut merged = PolyMesh::new();
-    for name in scene.part_names() {
-        if let Ok(part) = scene.get_part(&name) {
-            merged.append_mesh(part);
-        }
+    for node in scene.placed_nodes() {
+        merged.append_mesh(&node.world_mesh());
     }
     merged
 }

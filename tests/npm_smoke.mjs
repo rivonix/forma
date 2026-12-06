@@ -56,7 +56,41 @@ section(flange, 0.0)
   assert.ok(s.tx("checkpoint", "v1").includes("OK checkpoint"));
   s.eval("b = cyl(0.5, 4)", { strict: true });
   assert.ok(s.inspect().text.includes("parts=2"));
+  for (const [options, name] of [[{}, "b"], [{ part: "a" }, "a"]]) {
+    const bytes = Buffer.from(s.exportBytes("glb", options));
+    const gltf = JSON.parse(bytes.toString("utf8", 20, 20 + bytes.readUInt32LE(12)));
+    assert.equal(gltf.nodes[0].name, name, "GLB node uses the exported part name");
+    assert.equal(gltf.meshes[0].name, name, "GLB mesh uses the exported part name");
+  }
+  assert.throws(() => s.exportSceneBytes("blend"), (error) => {
+    const [message, supported] = error.message.split("(supported: ");
+    assert.match(message, /unsupported scene export extension '\.blend'/);
+    assert.equal(supported, ".glb, .obj, .stl, .3mf, .step, .stp, .png, .svg)");
+    return true;
+  });
   assert.ok(s.tx("rollback", "v1").includes("parts=1"));
+  const glbMaxX = () => {
+    const glb = Buffer.from(s.exportBytes("glb"));
+    const doc = JSON.parse(glb.toString("utf8", 20, 20 + glb.readUInt32LE(12)));
+    return doc.accessors[doc.meshes[0].primitives[0].attributes.POSITION].max[0];
+  };
+  const beforeSize = glbMaxX();
+  const beforeUnitChange = s.syncStatus();
+  assert.throws(() => s.eval("invalid(", { unit: "mm" }));
+  assert.deepEqual(s.syncStatus(), beforeUnitChange);
+  s.setUnit("mm");
+  assert.equal(s.syncStatus().stale_export, true);
+  const unitRevision = s.syncStatus().rev;
+  s.setUnit("millimeters");
+  assert.equal(s.syncStatus().rev, unitRevision);
+  assert.ok(Math.abs(glbMaxX() / beforeSize - 0.001) < 1e-9);
+  s.tx("undo");
+  assert.equal(glbMaxX(), beforeSize);
+  assert.doesNotMatch(s.inspect().text, /unit=mm/);
+  s.eval("section(a,0)", { unit: "mm" });
+  assert.match(s.inspect().text, /unit=mm/);
+  s.tx("undo");
+  assert.doesNotMatch(s.inspect().text, /unit=mm/);
   s.free();
   console.log("PASS 1/5: JS/WASM ESM API (GLB/STEP/3MF/STL/OBJ/PNG/SVG + stateful tx)");
 
@@ -143,6 +177,12 @@ section(flange, 0.0)
   const cli = join(ROOT, "bin", "forma.mjs");
   const ver = execFileSync(process.execPath, [cli, "--version"], { encoding: "utf-8" }).trim();
   assert.equal(ver, `forma ${pkgVersion}`, ver);
+
+  const boxInput = { input: "p = box(1,1,1)\n", encoding: "utf-8" };
+  const critique = execFileSync(process.execPath, [cli, "eval", "--critique", "--raw-box"], boxInput);
+  assert.match(critique, /^lint\[INFO\|RAW_BOX\]: p: .+/m);
+  const cleanCritique = execFileSync(process.execPath, [cli, "eval", "--critique"], boxInput);
+  assert.doesNotMatch(cleanCritique, /lint/i);
 
   const cliGlb = join(tmp, "cli.glb");
   const cliPng = join(tmp, "cli.png");
@@ -333,6 +373,7 @@ section(flange, 0.0)
     { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "eval", arguments: { code: "clash = box(2,2,2, at=(0.5,0,0))" } } },
     { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "eval", arguments: { code: "bad = box(1,1,1) | solidify()" } } },
     { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "eval", arguments: { code: "extra = box(1,1,1, at=(12,0,0))", out: [join(tmp, "bad.xyz")], scene: true } } },
+    { jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "eval", arguments: { code: "tiny = box(0.012,0.01,0.008)", out: [join(tmp, "tiny.glb")] } } },
   ];
   const mcpResponses = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs"), "--log", mcpLog], {
@@ -351,7 +392,7 @@ section(flange, 0.0)
     child.stdin.end();
   });
 
-  assert.equal(mcpResponses.length, 12);
+  assert.equal(mcpResponses.length, requests.length);
   assert.equal(mcpResponses[1].result.tools.length, 4);
   assert.equal(mcpResponses[1].result.tools[0].inputSchema.properties.part.type, "string");
   for (let i = 2; i <= 9; i++) {
@@ -397,9 +438,10 @@ section(flange, 0.0)
   assert.equal(mcpResponses[11].result.isError, true);
   const partialText = mcpResponses[11].result.content[0].text;
   assert.ok(partialText.includes("- extra:") && partialText.includes("failed after eval succeeded (scene at r"), partialText);
+  assert.match(mcpResponses[12].result.content[0].text, /OK exported [^\n]+ vol=9\.60e-7/);
   // Verify JSONL session journal
   const journal = readFileSync(mcpLog, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
-  assert.equal(journal.length, 10);
+  assert.equal(journal.length, 11);
   assert.equal(journal[0].rec, "r1");
   assert.equal(journal[4].stale_render, true);
   assert.equal(journal[5].stale_render, false);

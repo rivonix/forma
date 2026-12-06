@@ -166,38 +166,108 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
         }
     }
 
-    // Eliminate non-manifold 2x2 edge-pinch checkerboards so Surface Nets is provably NM=0!
-    for _pass in 0..4 {
+    // Eliminate all non-manifold 2x2 edge-pinch checkerboards and 2x2x2 vertex-pinches.
+    // By planar graph duality on the cube Q_3, a Surface Nets cell produces a single manifold
+    // disk neighborhood (0 non-manifold edges, 0 pinch vertices) iff both the inside corners
+    // (`mask`) and outside corners (`!mask`) are 6-connected in Q_3.
+    const fn is_connected_q3(sub: u8) -> bool {
+        if sub == 0 {
+            return true;
+        }
+        let start = sub.trailing_zeros() as u8;
+        let mut vis = 1u8 << start;
+        let mut frontier = vis;
+        while frontier != 0 {
+            let mut next = 0u8;
+            let mut f = frontier;
+            while f != 0 {
+                let c = f.trailing_zeros() as u8;
+                f &= f - 1;
+                next |= (1u8 << (c ^ 1)) | (1u8 << (c ^ 2)) | (1u8 << (c ^ 4));
+            }
+            frontier = next & sub & !vis;
+            vis |= frontier;
+        }
+        vis == sub
+    }
+    const MANIFOLD_MASK: [bool; 256] = {
+        let mut tbl = [false; 256];
+        let mut m = 0usize;
+        while m < 256 {
+            let b = m as u8;
+            tbl[m] = b == 0 || b == 255 || (is_connected_q3(b) && is_connected_q3(!b));
+            m += 1;
+        }
+        tbl
+    };
+
+    // Monotone interior-only (`false -> true`) repair guarantees termination and keeps the
+    // outer padding layer (`0` and `n-1`) strictly `false` (preserving B=0).
+    let max_passes = (nx + ny + nz).max(64);
+    for _pass in 0..max_passes {
         let mut changed = false;
-        for z in 1..(nz - 1) {
-            for y in 1..(ny - 1) {
-                for x in 1..(nx - 1) {
-                    let a = inside[idx3(x, y, z)];
-                    let b = inside[idx3(x + 1, y, z)];
-                    let c = inside[idx3(x, y + 1, z)];
-                    let d = inside[idx3(x + 1, y + 1, z)];
-                    if (a && d && !b && !c) || (!a && !d && b && c) {
-                        inside[idx3(x + 1, y, z)] = true;
-                        inside[idx3(x, y + 1, z)] = true;
-                        changed = true;
+        for z in 0..(nz - 1) {
+            let z0_in = z >= 1 && z <= nz - 2;
+            let z1_in = z < nz - 2;
+            for y in 0..(ny - 1) {
+                let y0_in = y >= 1 && y <= ny - 2;
+                let y1_in = y < ny - 2;
+                for x in 0..(nx - 1) {
+                    let mut mask = 0u8;
+                    if inside[idx3(x, y, z)] { mask |= 1; }
+                    if inside[idx3(x + 1, y, z)] { mask |= 2; }
+                    if inside[idx3(x, y + 1, z)] { mask |= 4; }
+                    if inside[idx3(x + 1, y + 1, z)] { mask |= 8; }
+                    if inside[idx3(x, y, z + 1)] { mask |= 16; }
+                    if inside[idx3(x + 1, y, z + 1)] { mask |= 32; }
+                    if inside[idx3(x, y + 1, z + 1)] { mask |= 64; }
+                    if inside[idx3(x + 1, y + 1, z + 1)] { mask |= 128; }
+                    if MANIFOLD_MASK[mask as usize] {
+                        continue;
                     }
-                    let e = inside[idx3(x, y, z + 1)];
-                    let f = inside[idx3(x + 1, y, z + 1)];
-                    if (a && f && !b && !e) || (!a && !f && b && e) {
-                        inside[idx3(x + 1, y, z)] = true;
-                        inside[idx3(x, y, z + 1)] = true;
-                        changed = true;
+                    let x0_in = x >= 1 && x <= nx - 2;
+                    let x1_in = x < nx - 2;
+                    let mut interior = 0u8;
+                    if x0_in && y0_in && z0_in { interior |= 1; }
+                    if x1_in && y0_in && z0_in { interior |= 2; }
+                    if x0_in && y1_in && z0_in { interior |= 4; }
+                    if x1_in && y1_in && z0_in { interior |= 8; }
+                    if x0_in && y0_in && z1_in { interior |= 16; }
+                    if x1_in && y0_in && z1_in { interior |= 32; }
+                    if x0_in && y1_in && z1_in { interior |= 64; }
+                    if x1_in && y1_in && z1_in { interior |= 128; }
+                    let avail = interior & !mask;
+                    let mut best_add = avail;
+                    let mut best_cnt = avail.count_ones() + 1;
+                    let mut sub = avail;
+                    while sub != 0 {
+                        let cnt = sub.count_ones();
+                        if cnt <= best_cnt
+                            && MANIFOLD_MASK[(mask | sub) as usize]
+                            && (cnt < best_cnt || sub < best_add)
+                        {
+                            best_cnt = cnt;
+                            best_add = sub;
+                        }
+                        sub = (sub - 1) & avail;
                     }
-                    let g = inside[idx3(x, y + 1, z + 1)];
-                    if (a && g && !c && !e) || (!a && !g && c && e) {
-                        inside[idx3(x, y + 1, z)] = true;
-                        inside[idx3(x, y, z + 1)] = true;
+                    if best_add != 0 {
+                        if best_add & 1 != 0 { inside[idx3(x, y, z)] = true; }
+                        if best_add & 2 != 0 { inside[idx3(x + 1, y, z)] = true; }
+                        if best_add & 4 != 0 { inside[idx3(x, y + 1, z)] = true; }
+                        if best_add & 8 != 0 { inside[idx3(x + 1, y + 1, z)] = true; }
+                        if best_add & 16 != 0 { inside[idx3(x, y, z + 1)] = true; }
+                        if best_add & 32 != 0 { inside[idx3(x + 1, y, z + 1)] = true; }
+                        if best_add & 64 != 0 { inside[idx3(x, y + 1, z + 1)] = true; }
+                        if best_add & 128 != 0 { inside[idx3(x + 1, y + 1, z + 1)] = true; }
                         changed = true;
                     }
                 }
             }
         }
-        if !changed { break; }
+        if !changed {
+            break;
+        }
     }
 
     let mut out = PolyMesh::new();

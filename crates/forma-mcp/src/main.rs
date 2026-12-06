@@ -6,6 +6,7 @@
 //!   3. `tx`      — Copy-on-write snapshot control (`checkpoint`, `rollback`, `undo`, `reset`)
 //!   4. `export`  — Export `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.blend` (via Blender bridge), or 4-view `.png`
 
+use forma_core::invariants::DisplayVolume;
 use forma_core::{Scene, SceneError};
 use forma_lang::{eval_script, spec_topic, Dialect, SPEC_PIPE};
 use serde_json::{json, Value};
@@ -288,12 +289,12 @@ fn export_single_path(
         let inv = scene.export(&path, part).map_err(|e| format!("ERR: {e}"))?;
         scene.mark_exported();
         let msg = format!(
-            "OK exported '{p}' V={} F={} WT={} NM={} vol={:.3}",
+            "OK exported '{p}' V={} F={} WT={} NM={} vol={}",
             inv.verts,
             inv.faces,
             if inv.watertight { "ok" } else { "BAD" },
             inv.non_manifold_edges,
-            inv.volume
+            DisplayVolume(inv.volume)
         );
         Ok((msg, None))
     }

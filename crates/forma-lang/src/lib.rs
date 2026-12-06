@@ -31,10 +31,23 @@ impl Dialect {
 /// Evaluate a script in the chosen dialect against a Scene, returning a compact Observation.
 /// On any error, the Scene is automatically rolled back to its pre-eval state (transactional!).
 pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Observation, String> {
+    eval_script_with_unit(scene, dialect, src, None)
+}
+
+/// Apply an optional starting unit inside the same undo/rollback boundary as the script.
+pub fn eval_script_with_unit(
+    scene: &mut Scene,
+    dialect: Dialect,
+    src: &str,
+    unit: Option<forma_core::Unit>,
+) -> Result<Observation, String> {
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
     let prev = scene.invariants_map();
     let tx = scene.begin_transaction();
+    if let Some(unit) = unit {
+        scene.unit = unit;
+    }
     scene.take_notes();
     scene.take_warnings();
     let res = match dialect {
@@ -93,6 +106,8 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "decimate" | "lod" => Some("decimate(ratio=0.5, faces=)"),
         "remesh" => Some("remesh(voxel_size=0.0)"),
         "bisect" => Some("bisect(normal=(0,0,1), offset=0.0, clear_inner=false)"),
+        "load_scene" => Some("load_scene(\"path.glb\", yup=)"),
+        "load_solid" => Some("load_solid(\"path.glb\", yup=)"),
         "load" | "import" => Some("load(\"path.glb|obj|stl\", yup=)"),
         "group" => Some("group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"])"),
         "inst" | "instance" => Some("inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=)"),

@@ -399,3 +399,50 @@ fn scene_revision_staleness_and_view_bytes_helpers() {
     }
     assert!(scene.render_preview_view_bytes(Some("a"), 128, "invalid_view").is_err());
 }
+
+#[test]
+fn observations_keep_small_nonzero_volumes_visible() {
+    let mut scene = Scene::new();
+    let empty = scene.invariants_map();
+    scene.add_box("part", 0.012, 0.010, 0.008, Vec3::ZERO).unwrap();
+    let obs = scene.observe(0.0, Some(&empty));
+    assert!(scene.observe_part("part").unwrap().contains("vol=9.60e-7 "));
+    assert_eq!(obs.diff, "+part (vol=9.60e-7)");
+
+    let small = scene.invariants_map();
+    scene.add_box("part", 0.02, 0.1, 0.1, Vec3::ZERO).unwrap();
+    let larger = scene.invariants_map();
+    assert_eq!(
+        scene.observe(0.0, Some(&small)).diff,
+        "part: vol +1.99e-4 -> 2.00e-4 | F +0"
+    );
+    scene.add_box("part", 0.012, 0.010, 0.008, Vec3::ZERO).unwrap();
+    assert_eq!(
+        scene.observe(0.0, Some(&larger)).diff,
+        "part: vol -1.99e-4 -> 9.60e-7 | F +0"
+    );
+
+    scene.add_box("part", 1.0, 1.0, 1.0, Vec3::ZERO).unwrap();
+    assert!(scene.observe_part("part").unwrap().contains("vol=1.000 "));
+}
+
+#[test]
+fn volume_diffs_use_the_part_scale() {
+    let mut scene = Scene::new();
+    scene.add_box("part", 0.1, 0.1, 0.15, Vec3::ZERO).unwrap();
+    assert!(scene.observe_part("part").unwrap().contains("vol=0.00150 "));
+
+    let prev = scene.invariants_map();
+    scene.add_box("part", 0.1, 0.1, 0.145, Vec3::ZERO).unwrap();
+    let diff = scene.observe(0.0, Some(&prev)).diff;
+    assert_eq!(diff, "part: vol -5.00e-5 -> 0.00145 | F +0");
+
+    scene.add_box("part", 300.0, 200.0, 100.0, Vec3::ZERO).unwrap();
+    let mut prev = scene.invariants_map();
+    let part = prev.get_mut("part").unwrap();
+    part.volume -= 9.31e-10;
+    assert!(scene.observe(0.0, Some(&prev)).diff.is_empty());
+    prev.get_mut("part").unwrap().faces -= 1;
+    let diff = scene.observe(0.0, Some(&prev)).diff;
+    assert_eq!(diff, "part: vol +0.000 -> 6000000.000 | F +1");
+}

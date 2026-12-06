@@ -424,15 +424,21 @@ fn main() {
                     "NOTE: scene has {total_objs} objects, but exported/rendered only the last part ('{last}') because --scene was not set. Pass --scene to export/render all {total_objs} objects together."
                 );
             }
+            let fail_output = |msg: String| -> ! {
+                if as_json {
+                    println!("{}", serde_json::json!({ "ok": false, "error": msg }));
+                } else {
+                    eprintln!("ERR: {msg}");
+                }
+                process::exit(1);
+            };
             if let Some(ref out) = out_path {
                 if export_scene {
                     if let Err(e) = scene.export_scene_path(out) {
-                        eprintln!("ERR: scene export failed: {e}");
-                        process::exit(1);
+                        fail_output(format!("scene export failed: {e}"));
                     }
                 } else if let Err(e) = scene.export(out, None) {
-                    eprintln!("ERR: export failed: {e}");
-                    process::exit(1);
+                    fail_output(format!("export failed: {e}"));
                 }
             }
             if let Some(ref png) = render_path {
@@ -442,8 +448,7 @@ fn main() {
                     scene.render_preview_view(png, None, render_size, &render_view)
                 };
                 if let Err(e) = res {
-                    eprintln!("ERR: render failed: {e}");
-                    process::exit(1);
+                    fail_output(format!("render failed: {e}"));
                 }
             }
             if let Some(ref svg) = draw_path {
@@ -453,8 +458,7 @@ fn main() {
                     scene.export_blueprint_svg(svg, None)
                 };
                 if let Err(e) = res {
-                    eprintln!("ERR: draw failed: {e}");
-                    process::exit(1);
+                    fail_output(format!("draw failed: {e}"));
                 }
             }
             let lint_report = if critique {

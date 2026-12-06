@@ -269,7 +269,9 @@ fn test_unit_bridge_and_input_formats_stl_obj_glb_forma() {
 
     let stl_bytes = export_mesh_bytes(&box_mm, "stl").unwrap();
     let obj_bytes = export_mesh_bytes(&box_mm, "obj").unwrap();
-    let glb_bytes = export_mesh_bytes(&box_mm, "glb").unwrap();
+    let glb_bytes =
+        forma_core::export::write_glb_bytes_with_unit(&box_mm, true, forma_core::Unit::Millimeter)
+            .unwrap();
 
     let stl_path = dir.join("box.stl");
     let obj_path = dir.join("box.obj");

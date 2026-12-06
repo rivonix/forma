@@ -2,7 +2,7 @@
 //! 256x256 studio thumbnail) and mm-scaled faceted AP214 `.step` exporter.
 
 use crate::profiles::{MaterialProfile, PrinterProfile};
-use crate::units::{scale_mesh_to_mm, scale_scene_to_mm};
+use crate::units::scale_mesh_to_mm;
 use crate::PrintError;
 use forma_core::math::{Aabb, Vec3};
 use forma_core::render::render_quad_png_bytes;
@@ -1249,7 +1249,7 @@ pub fn export_3mf_bytes(
 }
 
 /// Export a multi-part [`Scene`] to an OPC Deflate `.3mf` archive (`unit="millimeter"`),
-/// preserving all non-empty parts in sorted `scene.part_names()` order.
+/// preserving all non-empty named parts and placed instances.
 pub fn export_3mf_scene_bytes(
     scene: &Scene,
     printer: &PrinterProfile,
@@ -1262,36 +1262,34 @@ pub fn export_3mf_scene_bytes(
             options.scale_to_mm
         )));
     }
-    let scaled_scene = scale_scene_to_mm(scene, options.scale_to_mm);
-    let mut parts: Vec<(String, PolyMesh)> = Vec::new();
-    for name in scaled_scene.part_names() {
-        if let Ok(part) = scaled_scene.get_part(&name) {
-            if !part.verts.is_empty() && !part.faces.is_empty() {
-                parts.push((name, part.as_ref().clone()));
-            }
+    let mut parts = Vec::new();
+    for node in scene.placed_nodes() {
+        if node.mesh.verts.is_empty() || node.mesh.faces.is_empty() {
+            continue;
         }
-    }
-    if parts.is_empty() {
-        return Err(PrintError::InvalidMesh(
-            "cannot export empty scene to 3MF".into(),
-        ));
+        let mut part = node.world_mesh().into_owned();
+        if options.scale_to_mm != 1.0 {
+            part.scale(Vec3::splat(options.scale_to_mm));
+        }
+        parts.push((node.name.to_owned(), part));
     }
     export_3mf_parts(&parts, printer, material, options)
 }
 
 // ============================================================================
-// mm-Scaled Faceted AP214 STEP Exporter
+// mm-Scaled Analytic B-Rep AP214 STEP Exporter
 // ============================================================================
 
-/// Export a [`PolyMesh`] assumed to already be in **millimeters** to a faceted
-/// ISO-10303-21 AP214 `.step` byte buffer (`SI_UNIT(.MILLI.,.METRE.)`).
+/// Export a [`PolyMesh`] assumed to already be in **millimeters** to an analytic
+/// B-Rep ISO-10303-21 AP214 `.step` byte buffer (`SI_UNIT(.MILLI.,.METRE.)`),
+/// delegating to `forma_core::export::write_step_bytes_with_unit`.
 pub fn export_step_mm_bytes(mesh: &PolyMesh) -> crate::Result<Vec<u8>> {
     export_step_scaled_mm_bytes(mesh, 1.0)
 }
 
-/// Scale `mesh` by `scale_to_mm` and export to a faceted ISO-10303-21 AP214
-/// `.step` byte buffer (`SI_UNIT(.MILLI.,.METRE.)`) with zero-length edge,
-/// orthogonal `ref_dir`, finiteness, and bounds guards.
+/// Scale `mesh` (and its analytic surface table) by `scale_to_mm` and export to
+/// an analytic B-Rep ISO-10303-21 AP214 `.step` byte buffer
+/// (`SI_UNIT(.MILLI.,.METRE.)`) with finiteness and bounds guards.
 pub fn export_step_scaled_mm_bytes(mesh: &PolyMesh, scale_to_mm: f64) -> crate::Result<Vec<u8>> {
     if !scale_to_mm.is_finite() || scale_to_mm <= 0.0 {
         return Err(PrintError::InvalidUnit(format!(
@@ -1299,207 +1297,18 @@ pub fn export_step_scaled_mm_bytes(mesh: &PolyMesh, scale_to_mm: f64) -> crate::
         )));
     }
     validate_mesh_bounds(mesh, "step_part")?;
-    let scaled = scale_mesh_to_mm(mesh, scale_to_mm);
+    let mut scaled = scale_mesh_to_mm(mesh, scale_to_mm);
     validate_mesh_bounds(&scaled, "step_part")?;
-
-    let mut used = vec![false; scaled.verts.len()];
-    for f in &scaled.faces {
-        for &vi in &f.verts {
-            used[vi] = true;
+    // Repeated corners cannot define an EDGE_CURVE. Keep the first vertex of each run.
+    let same_point = |a: usize, b: usize| (scaled.verts[a] - scaled.verts[b]).len_sq() <= 1e-18;
+    for face in &mut scaled.faces {
+        face.verts.dedup_by(|a, b| same_point(*a, *b));
+        if face.verts.len() > 1 && same_point(face.verts[0], face.verts[face.verts.len() - 1]) {
+            face.verts.pop();
         }
     }
-
-    let mut s = String::with_capacity(scaled.verts.len() * 120 + scaled.faces.len() * 480 + 2048);
-    s.push_str(
-        "ISO-10303-21;\n\
-         HEADER;\n\
-         FILE_DESCRIPTION(('Forma-Print Pure-Rust Faceted Manifold Solid (Millimeters)'),'2;1');\n\
-         FILE_NAME('forma_part.step','2026-12-03T00:00:00',('forma-print'),('forma-print 0.4'),'forma-print','forma-print','');\n\
-         FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n\
-         ENDSEC;\n\
-         DATA;\n\
-         #1=APPLICATION_CONTEXT('automotive design');\n\
-         #2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n\
-         #3=PRODUCT_CONTEXT('',#1,'mechanical');\n\
-         #4=PRODUCT('forma_part','forma_part','',(#3));\n\
-         #5=PRODUCT_DEFINITION_FORMATION('','',#4);\n\
-         #6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n\
-         #7=PRODUCT_DEFINITION('design','',#5,#6);\n\
-         #8=PRODUCT_DEFINITION_SHAPE('','',#7);\n\
-         #9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n\
-         #10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n\
-         #11=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n\
-         #12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.000000E-3),#9,'distance_accuracy_value','');\n\
-         #13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context'));\n",
-    );
-
-    let mut next_id = 20usize;
-    let mut alloc = || {
-        let id = next_id;
-        next_id += 1;
-        id
-    };
-
-    // 1. Used vertices -> CARTESIAN_POINT + VERTEX_POINT
-    let mut cp_ids = vec![0usize; scaled.verts.len()];
-    let mut vp_ids = vec![0usize; scaled.verts.len()];
-    for (vi, v) in scaled.verts.iter().enumerate() {
-        if !used[vi] {
-            continue;
-        }
-        let cpid = alloc();
-        let vpid = alloc();
-        let _ = writeln!(
-            s,
-            "#{cpid}=CARTESIAN_POINT('',({:.6},{:.6},{:.6}));",
-            v.x, v.y, v.z
-        );
-        let _ = writeln!(s, "#{vpid}=VERTEX_POINT('',#{cpid});");
-        cp_ids[vi] = cpid;
-        vp_ids[vi] = vpid;
-    }
-
-    // 2. Deduplicated non-zero-length undirected edges -> DIRECTION + VECTOR + LINE + EDGE_CURVE
-    let mut edge_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    for f in &scaled.faces {
-        let n = f.verts.len();
-        for i in 0..n {
-            let u = f.verts[i];
-            let v = f.verts[(i + 1) % n];
-            if u == v {
-                continue;
-            }
-            let key = if u < v { (u, v) } else { (v, u) };
-            if edge_map.contains_key(&key) {
-                continue;
-            }
-            let delta = scaled.verts[key.1] - scaled.verts[key.0];
-            if delta.len_sq() <= 1e-18 {
-                continue;
-            }
-            let d = delta.normalized();
-            let dir_id = alloc();
-            let vec_id = alloc();
-            let line_id = alloc();
-            let ec_id = alloc();
-            let _ = writeln!(
-                s,
-                "#{dir_id}=DIRECTION('',({:.8},{:.8},{:.8}));",
-                d.x, d.y, d.z
-            );
-            let _ = writeln!(s, "#{vec_id}=VECTOR('',#{dir_id},1.0);");
-            let _ = writeln!(s, "#{line_id}=LINE('',#{},#{vec_id});", cp_ids[key.0]);
-            let _ = writeln!(
-                s,
-                "#{ec_id}=EDGE_CURVE('',#{},#{},#{line_id},.T.);",
-                vp_ids[key.0], vp_ids[key.1]
-            );
-            edge_map.insert(key, ec_id);
-        }
-    }
-
-    // 3. Faces -> ORIENTED_EDGE + EDGE_LOOP + FACE_OUTER_BOUND + PLANE + ADVANCED_FACE
-    let mut face_ids = Vec::with_capacity(scaled.faces.len());
-    for (fi, f) in scaled.faces.iter().enumerate() {
-        let n = f.verts.len();
-        if n < 3 {
-            continue;
-        }
-        let fnrm = scaled.face_normal(fi);
-        if !fnrm.is_finite() || fnrm.len_sq() < 0.5 {
-            continue;
-        }
-
-        let mut oe_ids = Vec::with_capacity(n);
-        let mut ref_dir_opt: Option<Vec3> = None;
-        for i in 0..n {
-            let u = f.verts[i];
-            let v = f.verts[(i + 1) % n];
-            if u == v {
-                continue;
-            }
-            let (key, same_sense) = if u < v { ((u, v), ".T.") } else { ((v, u), ".F.") };
-            let Some(&ec_id) = edge_map.get(&key) else {
-                continue;
-            };
-            if ref_dir_opt.is_none() {
-                let edge = scaled.verts[v] - scaled.verts[u];
-                let ortho = edge - fnrm * edge.dot(fnrm);
-                if ortho.len_sq() > 1e-20 {
-                    ref_dir_opt = Some(ortho.normalized());
-                }
-            }
-            let oe_id = alloc();
-            let _ = writeln!(
-                s,
-                "#{oe_id}=ORIENTED_EDGE('',*,*,#{ec_id},{same_sense});"
-            );
-            oe_ids.push(oe_id);
-        }
-        if oe_ids.len() < 3 {
-            continue;
-        }
-        let ref_dir = ref_dir_opt.unwrap_or_else(|| {
-            let fallback = if fnrm.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-            fnrm.cross(fallback).normalized()
-        });
-
-        let el_id = alloc();
-        let oe_list: Vec<String> = oe_ids.iter().map(|id| format!("#{id}")).collect();
-        let _ = writeln!(s, "#{el_id}=EDGE_LOOP('',({}));", oe_list.join(","));
-        let fb_id = alloc();
-        let _ = writeln!(s, "#{fb_id}=FACE_OUTER_BOUND('',#{el_id},.T.);");
-        let n_dir = alloc();
-        let r_dir = alloc();
-        let ax_id = alloc();
-        let pl_id = alloc();
-        let af_id = alloc();
-        let _ = writeln!(
-            s,
-            "#{n_dir}=DIRECTION('',({:.8},{:.8},{:.8}));",
-            fnrm.x, fnrm.y, fnrm.z
-        );
-        let _ = writeln!(
-            s,
-            "#{r_dir}=DIRECTION('',({:.8},{:.8},{:.8}));",
-            ref_dir.x, ref_dir.y, ref_dir.z
-        );
-        let _ = writeln!(
-            s,
-            "#{ax_id}=AXIS2_PLACEMENT_3D('',#{},#{n_dir},#{r_dir});",
-            cp_ids[f.verts[0]]
-        );
-        let _ = writeln!(s, "#{pl_id}=PLANE('',#{ax_id});");
-        let _ = writeln!(s, "#{af_id}=ADVANCED_FACE('',(#{fb_id}),#{pl_id},.T.);");
-        face_ids.push(af_id);
-    }
-
-    if face_ids.is_empty() {
-        return Err(PrintError::Export(
-            "mesh produced no valid planar faces for STEP export".into(),
-        ));
-    }
-
-    let sh_id = alloc();
-    let msb_id = alloc();
-    let rep_id = alloc();
-    let sdr_id = alloc();
-    let f_list: Vec<String> = face_ids.iter().map(|id| format!("#{id}")).collect();
-    let _ = writeln!(s, "#{sh_id}=CLOSED_SHELL('',({}));", f_list.join(","));
-    let _ = writeln!(
-        s,
-        "#{msb_id}=MANIFOLD_SOLID_BREP('forma_solid',#{sh_id});"
-    );
-    let _ = writeln!(
-        s,
-        "#{rep_id}=ADVANCED_BREP_SHAPE_REPRESENTATION('forma_part',(#{msb_id}),#13);"
-    );
-    let _ = writeln!(
-        s,
-        "#{sdr_id}=SHAPE_DEFINITION_REPRESENTATION(#8,#{rep_id});"
-    );
-    s.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
-    Ok(s.into_bytes())
+    forma_core::export::write_step_bytes_with_unit(&scaled, forma_core::Unit::Millimeter)
+        .map_err(PrintError::Export)
 }
 
 #[cfg(test)]
@@ -1982,6 +1791,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn scene_3mf_build_items_reference_both_placed_pins() {
+        let script =
+            "body=box(10,10,10)\n_pin=box(2,2,2)\ninst(_pin, at=[(20,0,0),(40,0,0)], name=\"pin\")";
+        let loaded = crate::load_forma_script(script, "assembly").unwrap();
+        let bytes = loaded
+            .export_3mf(
+                get_printer("bambu_p1s").unwrap(),
+                get_material("PLA").unwrap(),
+                &Export3mfOptions::default(),
+            )
+            .unwrap();
+        let entries = parse_and_verify_zip(&bytes);
+        let model = std::str::from_utf8(&entries["3D/3dmodel.model"].data).unwrap();
+        assert_eq!(model.matches("<item objectid=").count(), 3);
+        for name in ["body", "pin_0", "pin_1"] {
+            let object = model
+                .split("<object id=\"")
+                .skip(1)
+                .find(|entry| {
+                    entry
+                        .split('>')
+                        .next()
+                        .unwrap()
+                        .contains(&format!("name=\"{name}\""))
+                })
+                .expect("placed object in 3MF resources");
+            let id = object.split('"').next().unwrap();
+            assert!(model.contains(&format!("<item objectid=\"{id}\"/>")));
+        }
+        assert!(model.contains("<vertex x=\"41.000000\""));
+    }
+
+    #[test]
     fn test_step_mm_export_and_guards() {
         let mut m = make_box(40.0, 30.0, 20.0, 1);
         m.translate(Vec3::new(0.0, 0.0, 10.0));
@@ -1994,12 +1836,19 @@ pub(crate) mod tests {
         assert!(step.contains("20.000000"));
         assert!(step.trim_end().ends_with("END-ISO-10303-21;"));
 
-        // Scaled meters -> mm
+        // Scaled meters -> mm (box + analytic cylinder check)
         let meter_box = make_box(0.04, 0.03, 0.02, 1);
         let scaled_step =
             String::from_utf8(export_step_scaled_mm_bytes(&meter_box, 1000.0).unwrap()).unwrap();
         assert!(scaled_step.contains("20.000000"));
         assert!(scaled_step.contains("15.000000"));
+
+        let meter_cyl = forma_core::primitives::make_cylinder(0.01, 0.02, 32, 1);
+        let cyl_step =
+            String::from_utf8(export_step_scaled_mm_bytes(&meter_cyl, 1000.0).unwrap()).unwrap();
+        assert!(cyl_step.contains("CYLINDRICAL_SURFACE"));
+        assert!(cyl_step.contains("CIRCLE"));
+        assert!(cyl_step.contains("10.00000000"));
 
         // Empty / NaN / OOB / invalid scale guards
         assert!(matches!(
@@ -2049,15 +1898,18 @@ pub(crate) mod tests {
         assert!(!rels.contains("plate_1.png"));
 
         // Mesh with two distinct vertex indices sharing identical coordinates (zero-length edge)
-        let mut deg = PolyMesh::new();
-        let v0 = deg.add_vert(Vec3::new(0.0, 0.0, 0.0));
-        let v0_dup = deg.add_vert(Vec3::new(0.0, 0.0, 0.0));
-        let v1 = deg.add_vert(Vec3::new(10.0, 0.0, 0.0));
-        let v2 = deg.add_vert(Vec3::new(0.0, 10.0, 0.0));
-        deg.add_face(vec![v0, v0_dup, v1, v2], 1, None);
+        let mut deg = make_box(10.0, 10.0, 10.0, 1);
+        let v0 = deg.faces[0].verts[0];
+        let duplicate = deg.add_vert(deg.verts[v0]);
+        deg.faces[0].verts.insert(1, duplicate);
         let step = String::from_utf8(export_step_mm_bytes(&deg).unwrap()).unwrap();
         assert!(!step.contains("DIRECTION('',(0.00000000,0.00000000,0.00000000))"));
-        assert!(step.contains("ADVANCED_FACE"));
+        assert_eq!(step.matches("=EDGE_CURVE(").count(), 12);
+        assert_eq!(step.matches("=ADVANCED_FACE(").count(), 6);
+
+        // A single planar polygon, even with valid edges, cannot form a STEP solid.
+        deg.faces.truncate(1);
+        assert!(export_step_mm_bytes(&deg).is_err());
     }
 
     #[test]

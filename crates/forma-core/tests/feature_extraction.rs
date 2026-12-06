@@ -159,3 +159,25 @@ fn wall_thickness_p01_and_small_face_fallback() {
         mwt.p01
     );
 }
+
+#[test]
+fn analytic_surfaces_give_machine_exact_bore_radius_even_at_low_segs() {
+    // At segs=16, polygon chord fitting exhibits ~1.9% radial error, whereas reading
+    // mesh.surfaces directly recovers the exact analytic radius & center to < 1e-12.
+    let mut scene = Scene::new();
+    scene.add_box("plate", 20.0, 20.0, 4.0, Vec3::ZERO).unwrap();
+    let mut hole = make_cylinder(5.0, 10.0, 16, 2);
+    hole.translate(Vec3::new(2.5, -1.5, 0.0));
+    scene.set_part("hole", hole).unwrap();
+    scene
+        .boolean_parts("plate", "hole", BoolOp::Difference, false)
+        .unwrap();
+
+    let (_, f) = scene.features(Some("plate")).unwrap();
+    assert_eq!(f.cylinders.len(), 1);
+    let bore = &f.cylinders[0];
+    assert_eq!(bore.kind, "bore");
+    assert!((bore.radius - 5.0).abs() < 1e-12, "expected exact r=5.0, got {}", bore.radius);
+    assert!((bore.center[0] - 2.5).abs() < 1e-12, "expected exact cx=2.5, got {}", bore.center[0]);
+    assert!((bore.center[1] + 1.5).abs() < 1e-12, "expected exact cy=-1.5, got {}", bore.center[1]);
+}

@@ -103,10 +103,13 @@ fn default_exports_stay_metres() {
     assert!(!svg_mm.contains("100.000 m<"), "blueprint SVG must not label mm dimensions as metres");
 }
 
-fn glb_position_extent(glb: &[u8]) -> [f64; 3] {
+fn glb_json(glb: &[u8]) -> serde_json::Value {
     let jlen = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
-    let gltf: serde_json::Value =
-        serde_json::from_slice(&glb[20..20 + jlen]).expect("valid glb json");
+    serde_json::from_slice(&glb[20..20 + jlen]).expect("valid glb json")
+}
+
+fn glb_position_extent(glb: &[u8]) -> [f64; 3] {
+    let gltf = glb_json(glb);
     let min = gltf["accessors"][0]["min"]
         .as_array()
         .expect("accessor min array");
@@ -116,6 +119,27 @@ fn glb_position_extent(glb: &[u8]) -> [f64; 3] {
     [0, 1, 2].map(|k| {
         max[k].as_f64().expect("max coord") - min[k].as_f64().expect("min coord")
     })
+}
+
+#[test]
+fn single_part_glb_preserves_the_selected_name_in_bytes_and_on_disk() {
+    let mut scene = Scene::new();
+    let first = "first \"part\"";
+    scene.set_part(first, slab()).unwrap();
+    scene.set_part("last", slab()).unwrap();
+
+    let path = std::env::temp_dir().join(format!("forma-named-part-{}.glb", std::process::id()));
+    for (part, name) in [(None, "last"), (Some(first), first)] {
+        let bytes = scene.export_part_glb_bytes(part).unwrap();
+        let json = glb_json(&bytes);
+        assert_eq!(json["nodes"][0]["name"], name);
+        assert_eq!(json["meshes"][0]["name"], name);
+
+        scene.export(&path, part).unwrap();
+        let file_bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(file_bytes, bytes);
+    }
 }
 
 #[test]

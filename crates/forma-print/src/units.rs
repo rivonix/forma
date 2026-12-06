@@ -2,7 +2,7 @@
 
 use crate::PrintError;
 use forma_core::math::{Aabb, Vec3};
-use forma_core::{PolyMesh, Scene};
+use forma_core::{PolyMesh, Scene, Unit};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -52,6 +52,24 @@ pub fn resolve_unit_scale(
     is_forma_source: bool,
     aabb: &Aabb,
 ) -> Result<UnitScale, PrintError> {
+    let mut scale = resolve_input_unit(
+        mode,
+        explicit_scale,
+        is_forma_source.then_some(Unit::Meter),
+        aabb,
+    )?;
+    if is_forma_source && mode == UnitMode::Auto && explicit_scale.is_none() {
+        scale.inferred = true;
+    }
+    Ok(scale)
+}
+
+pub(crate) fn resolve_input_unit(
+    mode: UnitMode,
+    explicit_scale: Option<f64>,
+    source_unit: Option<Unit>,
+    aabb: &Aabb,
+) -> Result<UnitScale, PrintError> {
     let is_empty_sentinel = aabb.min == Vec3::splat(f64::INFINITY)
         && aabb.max == Vec3::splat(f64::NEG_INFINITY);
     if !is_empty_sentinel && (!aabb.min.is_finite() || !aabb.max.is_finite()) {
@@ -88,82 +106,44 @@ pub fn resolve_unit_scale(
         });
     }
 
-    let resolved = match mode {
-        UnitMode::Meters => {
-            if valid_aabb && max_dim > 5.0 {
-                let scaled_dim = max_dim * 1000.0;
-                if !scaled_dim.is_finite() {
-                    return Err(PrintError::InvalidMesh(
-                        "mesh coordinates overflow finite f64 range when scaled to mm".into(),
-                    ));
-                }
+    let known_unit = match mode {
+        UnitMode::Auto => source_unit,
+        UnitMode::Meters => Some(Unit::Meter),
+        UnitMode::Millimeters => Some(Unit::Millimeter),
+    };
+    let unit = match known_unit {
+        Some(unit) => {
+            if unit == Unit::Meter && valid_aabb && max_dim > 5.0 {
                 warnings.push(format!(
-                    "input max dimension {max_dim:.3} m exceeds 5.0 m ({scaled_dim:.1} mm); verify units",
+                    "input max dimension {max_dim:.3} m exceeds 5.0 m; verify units"
                 ));
             }
-            UnitScale {
-                source_unit: "m".into(),
-                scale_to_mm: 1000.0,
-                inferred: false,
-                warnings,
-            }
+            unit
         }
-        UnitMode::Millimeters => UnitScale {
-            source_unit: "mm".into(),
-            scale_to_mm: 1.0,
-            inferred: false,
-            warnings,
-        },
-        UnitMode::Auto => {
-            if is_forma_source {
-                if valid_aabb && max_dim > 5.0 {
-                    let scaled_dim = max_dim * 1000.0;
-                    if !scaled_dim.is_finite() {
-                        return Err(PrintError::InvalidMesh(
-                            "mesh coordinates overflow finite f64 range when scaled to mm".into(),
-                        ));
-                    }
-                    warnings.push(format!(
-                        "forma source max dimension {max_dim:.3} m exceeds 5.0 m (scaled to {scaled_dim:.1} mm); pass --unit mm if authored in millimeters",
-                    ));
-                }
-                UnitScale {
-                    source_unit: "m".into(),
-                    scale_to_mm: 1000.0,
-                    inferred: true,
-                    warnings,
-                }
-            } else if !valid_aabb {
-                warnings.push(
-                    "mesh has empty or invalid AABB; defaulting unit to mm (scale=1.0)".into(),
-                );
-                UnitScale {
-                    source_unit: "mm".into(),
-                    scale_to_mm: 1.0,
-                    inferred: true,
-                    warnings,
-                }
-            } else if max_dim >= 2.0 {
-                UnitScale {
-                    source_unit: "mm".into(),
-                    scale_to_mm: 1.0,
-                    inferred: true,
-                    warnings,
-                }
-            } else {
-                warnings.push(format!(
-                    "mesh max dimension {max_dim:.4} < 2.0; auto-inferred meters (scaling 1000x to mm); pass --unit mm for sub-2mm parts"
-                ));
-                UnitScale {
-                    source_unit: "m".into(),
-                    scale_to_mm: 1000.0,
-                    inferred: true,
-                    warnings,
-                }
-            }
+        None if !valid_aabb => {
+            warnings
+                .push("mesh has empty or invalid AABB; defaulting unit to mm (scale=1.0)".into());
+            Unit::Millimeter
+        }
+        None if max_dim >= 2.0 => Unit::Millimeter,
+        None => {
+            warnings.push(format!(
+                "mesh max dimension {max_dim:.4} < 2.0; auto-inferred meters (scaling 1000x to mm); pass --unit mm for sub-2mm parts"
+            ));
+            Unit::Meter
         }
     };
-
+    let resolved = UnitScale {
+        source_unit: unit.symbol().into(),
+        scale_to_mm: unit.meters_per_unit() * 1000.0,
+        inferred: known_unit.is_none(),
+        warnings,
+    };
+    if valid_aabb && !(max_dim * resolved.scale_to_mm).is_finite() {
+        return Err(PrintError::InvalidMesh(
+            "mesh dimensions overflow finite f64 range when scaled to mm".into(),
+        ));
+    }
     if !is_empty_sentinel
         && (!(aabb.min * resolved.scale_to_mm).is_finite()
             || !(aabb.max * resolved.scale_to_mm).is_finite())
@@ -185,45 +165,25 @@ pub fn scale_mesh_to_mm(mesh: &PolyMesh, scale_to_mm: f64) -> PolyMesh {
 }
 
 pub fn scale_scene_to_mm(scene: &Scene, scale_to_mm: f64) -> Scene {
-    if !scale_to_mm.is_finite() || scale_to_mm <= 0.0 || (scale_to_mm - 1.0).abs() <= 1e-12 {
+    if !scale_to_mm.is_finite() || scale_to_mm <= 0.0 {
         return scene.clone();
     }
-    let mut out = Scene::new();
-    out.strict_manifold = false;
-    out.allow_fs_import = scene.allow_fs_import;
-    out.max_faces_per_part = scene.max_faces_per_part;
-    out.max_statements = scene.max_statements;
-    out.assets = scene.assets.clone();
-    out.query_notes = scene.query_notes.clone();
-    out.eval_warnings = scene.eval_warnings.clone();
-
-    let last = scene.last_part_name().map(str::to_string);
-    for name in scene.part_names() {
-        if Some(&name) == last.as_ref() {
-            continue;
-        }
-        if let Ok(part) = scene.get_part(&name) {
-            let _ = out.set_part(name, scale_mesh_to_mm(part, scale_to_mm));
-        }
-    }
-    if let Some(last_name) = last {
-        if let Ok(part) = scene.get_part(&last_name) {
-            let _ = out.set_part(last_name, scale_mesh_to_mm(part, scale_to_mm));
-        }
-    }
-    out.strict_manifold = scene.strict_manifold;
-    out
+    let mut scaled = if (scale_to_mm - 1.0).abs() <= 1e-12 {
+        scene.clone()
+    } else {
+        scene.map_world_vertices(|point| point * scale_to_mm)
+    };
+    scaled.unit = Unit::Millimeter;
+    scaled
 }
 
 pub fn scene_aabb(scene: &Scene) -> Aabb {
     let mut acc = Aabb::empty();
-    for name in scene.part_names() {
-        if let Ok(part) = scene.get_part(&name) {
-            let bb = part.aabb();
-            if bb.is_valid() {
-                acc.include(bb.min);
-                acc.include(bb.max);
-            }
+    for node in scene.placed_nodes() {
+        let bb = node.world_mesh().aabb();
+        if bb.is_valid() {
+            acc.include(bb.min);
+            acc.include(bb.max);
         }
     }
     acc

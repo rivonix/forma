@@ -1,6 +1,6 @@
 # MCP, JS/TS/Edge, and HTTP API reference
 
-Exact interface contracts verified against `wrong-nebula/forma` `v0.4.5` (`crates/forma-mcp/src/main.rs`, `bin/forma-mcp.mjs`, `lib/edge.mjs`, `lib/workerd.mjs`, `lib/index.mjs`, `lib/index.d.ts`, and `crates/forma-server/src/main.rs`).
+The JavaScript and HTTP sections describe [Forma v0.4.5](https://github.com/wrong-nebula/forma/tree/v0.4.5). The MCP tool table below describes the native and npm servers on [main at `16fb483`](https://github.com/wrong-nebula/forma/tree/16fb483ba01b82baa3f8932ff095f8f5e8aaaa1f).
 
 ## MCP stdio JSON-RPC 2.0 API
 
@@ -9,16 +9,18 @@ Exact interface contracts verified against `wrong-nebula/forma` `v0.4.5` (`crate
 - **Protocol version**: `"2024-11-05"`.
 - **Server identity**: `{ "name": "forma-mcp", "version": "0.4.5" }`.
 - **Supported methods**: `initialize`, `ping`, `tools/list`, `tools/call`.
-- **Token footprint**: `721` `o200k` tokens across all 4 tool definitions (hard contributor ceiling `< 800`).
+- **Token budget**: The contributor ceiling is fewer than 800 `o200k` tokens across all four tool definitions.
 
 ### MCP tools
 
+In the v0.4.5 release, `tools/list` omits `eval.part` and advertises `eval.view` as a string. The main-branch schema includes `eval.part` and lists the supported views. Query `tools/list` on the running server to check which arguments it advertises.
+
 | Tool | Arguments | Defaults / behavior |
 | --- | --- | --- |
-| `eval` | `{ code: string, strict?: boolean }` | `strict` defaults to `true`. Executes `Forma-Pipe` transactionally with auto-rollback on error or strict invariant failure. Scalar variables persist across calls (and roll back with `tx`); `_`-prefixed mesh vars stay local. Embeds `SPEC_PIPE` in the tool description. |
-| `inspect` | `{ topic?: "deform" \| "curves" \| "uv" \| "normals" \| "remesh" \| "scene" }` | With no `topic`, returns compact scene state, invariants, and tags. With `topic`, returns the domain specification for that topic. |
+| `eval` | `{ code: string, strict?: boolean, out?: string[], part?: string, scene?: boolean, size?: integer, view?: "quad" \| "front" \| "back" \| "right" \| "left" \| "top" \| "iso" }` | `strict` defaults to `true`. Executes `Forma-Pipe` transactionally with auto-rollback on error or strict invariant failure. Scalar variables persist across calls (and roll back with `tx`); `_`-prefixed mesh vars stay local. Embeds `SPEC_PIPE` in the tool description. `out` exports or renders the listed paths in the same call (`.png` also returns inline). `scene: true` includes all named parts; `size` and `view` apply to fused previews. |
+| `inspect` | `{ topic?: "deform" \| "curves" \| "uv" \| "remesh" \| "scene", part?: string, lint?: boolean }` | With no `topic`, `part`, or `lint`, returns compact scene state, invariants, and tags. `part` returns that part's compiled features. `lint: true` runs Layer A craftsmanship checks and the pairwise contact graph. With `topic`, returns the domain specification for that topic. |
 | `tx` | `{ action: "checkpoint" \| "rollback" \| "undo" \| "reset", tag?: string }` | `tag` defaults to `"default"`. Mutates or restores O(1) `Arc<PolyMesh>` scene snapshots (including scalar variables and `Scene.unit`). |
-| `export` | `{ path: string, part?: string, scene?: boolean, size?: integer }` | Writes `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.blend` (via local Blender bridge), or `.png` (`size` defaults to `512`). When `scene: true`, exports or renders all named parts together (`.glb`, `.blend`, `.png`, or `.svg`). |
+| `export` | `{ path?: string, paths?: string[], part?: string, scene?: boolean, size?: integer, view?: "quad" \| "front" \| "back" \| "right" \| "left" \| "top" \| "iso" }` | Writes `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.blend` (via local Blender bridge), or `.png` (`size` defaults to `512`). Provide `path` and/or a non-empty `paths` array; omitting both returns `ERR: missing 'path' or non-empty 'paths'`. Named `view` selects the PNG camera. When `scene: true`, exports or renders all named parts together. |
 
 ## JavaScript / TypeScript / Edge WASM API (`forma-3d`)
 

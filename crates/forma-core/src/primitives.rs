@@ -1,6 +1,7 @@
 //! Watertight, manifold, semantically tagged primitive & procedural generators.
 //! All primitives follow Z-up right-handed coordinates with exact outward winding.
 
+use crate::analytic::{AnalyticSurface, SurfaceRef, MIN_ANALYTIC_CURVED_SEGS};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use smallvec::smallvec;
@@ -25,12 +26,24 @@ pub fn make_box(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
         m.add_vert(Vec3::new(hx, hy, hz)),    // 6
         m.add_vert(Vec3::new(-hx, hy, hz)),   // 7
     ];
-    m.add_face(smallvec![v[4], v[5], v[6], v[7]], op_id, Some("top"));
-    m.add_face(smallvec![v[0], v[3], v[2], v[1]], op_id, Some("bottom"));
-    m.add_face(smallvec![v[0], v[1], v[5], v[4]], op_id, Some("front"));
-    m.add_face(smallvec![v[2], v[3], v[7], v[6]], op_id, Some("back"));
-    m.add_face(smallvec![v[3], v[0], v[4], v[7]], op_id, Some("left"));
-    m.add_face(smallvec![v[1], v[2], v[6], v[5]], op_id, Some("right"));
+    let s_top = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, hz), Vec3::Z));
+    let s_bot = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, -hz), -Vec3::Z));
+    let s_front = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, -hy, 0.0), -Vec3::Y));
+    let s_back = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, hy, 0.0), Vec3::Y));
+    let s_left = m.add_surface(AnalyticSurface::plane(Vec3::new(-hx, 0.0, 0.0), -Vec3::X));
+    let s_right = m.add_surface(AnalyticSurface::plane(Vec3::new(hx, 0.0, 0.0), Vec3::X));
+    let f_top = m.add_face(smallvec![v[4], v[5], v[6], v[7]], op_id, Some("top"));
+    let f_bot = m.add_face(smallvec![v[0], v[3], v[2], v[1]], op_id, Some("bottom"));
+    let f_front = m.add_face(smallvec![v[0], v[1], v[5], v[4]], op_id, Some("front"));
+    let f_back = m.add_face(smallvec![v[2], v[3], v[7], v[6]], op_id, Some("back"));
+    let f_left = m.add_face(smallvec![v[3], v[0], v[4], v[7]], op_id, Some("left"));
+    let f_right = m.add_face(smallvec![v[1], v[2], v[6], v[5]], op_id, Some("right"));
+    m.faces[f_top].surface = Some(SurfaceRef::new(s_top, true));
+    m.faces[f_bot].surface = Some(SurfaceRef::new(s_bot, true));
+    m.faces[f_front].surface = Some(SurfaceRef::new(s_front, true));
+    m.faces[f_back].surface = Some(SurfaceRef::new(s_back, true));
+    m.faces[f_left].surface = Some(SurfaceRef::new(s_left, true));
+    m.faces[f_right].surface = Some(SurfaceRef::new(s_right, true));
     m
 }
 
@@ -57,6 +70,15 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
         return m;
     }
 
+    let tag_planar_face = |mesh: &mut PolyMesh, fi: usize| {
+        let n = mesh.face_normal(fi);
+        if n.len_sq() > 0.5 {
+            let p0 = mesh.verts[mesh.faces[fi].verts[0]];
+            let sid = mesh.add_surface(AnalyticSurface::plane(p0, n));
+            mesh.faces[fi].surface = Some(SurfaceRef::new(sid, true));
+        }
+    };
+
     if r_top <= 1e-9 {
         let apex = m.add_vert(Vec3::new(0.0, 0.0, hz));
         let mut bot_ring = Vec::with_capacity(segs);
@@ -64,12 +86,28 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
             let a = 2.0 * PI * (i as f64) / (segs as f64);
             bot_ring.push(m.add_vert(Vec3::new(r_bot * a.cos(), r_bot * a.sin(), -hz)));
         }
+        let side_surf = if segs >= MIN_ANALYTIC_CURVED_SEGS {
+            let semi = (r_bot / height).atan();
+            Some(SurfaceRef::new(
+                m.add_surface(AnalyticSurface::cone(Vec3::new(0.0, 0.0, hz), -Vec3::Z, 0.0, semi)),
+                true,
+            ))
+        } else {
+            None
+        };
         for i in 0..segs {
             let j = (i + 1) % segs;
-            m.add_face(smallvec![bot_ring[i], bot_ring[j], apex], op_id, Some("side"));
+            let fi = m.add_face(smallvec![bot_ring[i], bot_ring[j], apex], op_id, Some("side"));
+            if let Some(sr) = side_surf {
+                m.faces[fi].surface = Some(sr);
+            } else {
+                tag_planar_face(&mut m, fi);
+            }
         }
         let bot_rev: smallvec::SmallVec<[usize; 4]> = bot_ring.iter().rev().copied().collect();
-        m.add_face(bot_rev, op_id, Some("bottom"));
+        let fb = m.add_face(bot_rev, op_id, Some("bottom"));
+        let sb = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, -hz), -Vec3::Z));
+        m.faces[fb].surface = Some(SurfaceRef::new(sb, true));
         return m;
     }
 
@@ -80,12 +118,28 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
             let a = 2.0 * PI * (i as f64) / (segs as f64);
             top_ring.push(m.add_vert(Vec3::new(r_top * a.cos(), r_top * a.sin(), hz)));
         }
+        let side_surf = if segs >= MIN_ANALYTIC_CURVED_SEGS {
+            let semi = (r_top / height).atan();
+            Some(SurfaceRef::new(
+                m.add_surface(AnalyticSurface::cone(Vec3::new(0.0, 0.0, -hz), Vec3::Z, 0.0, semi)),
+                true,
+            ))
+        } else {
+            None
+        };
         for i in 0..segs {
             let j = (i + 1) % segs;
-            m.add_face(smallvec![apex, top_ring[j], top_ring[i]], op_id, Some("side"));
+            let fi = m.add_face(smallvec![apex, top_ring[j], top_ring[i]], op_id, Some("side"));
+            if let Some(sr) = side_surf {
+                m.faces[fi].surface = Some(sr);
+            } else {
+                tag_planar_face(&mut m, fi);
+            }
         }
         let top_f: smallvec::SmallVec<[usize; 4]> = top_ring.iter().copied().collect();
-        m.add_face(top_f, op_id, Some("top"));
+        let ft = m.add_face(top_f, op_id, Some("top"));
+        let st = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, hz), Vec3::Z));
+        m.faces[ft].surface = Some(SurfaceRef::new(st, true));
         return m;
     }
 
@@ -97,18 +151,49 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
         bot_ring.push(m.add_vert(Vec3::new(r_bot * c, r_bot * s, -hz)));
         top_ring.push(m.add_vert(Vec3::new(r_top * c, r_top * s, hz)));
     }
+    let side_surf = if segs >= MIN_ANALYTIC_CURVED_SEGS {
+        if (r_top - r_bot).abs() <= 1e-12 {
+            Some(SurfaceRef::new(
+                m.add_surface(AnalyticSurface::cylinder(Vec3::ZERO, Vec3::Z, r_bot)),
+                true,
+            ))
+        } else if r_top > r_bot {
+            let semi = ((r_top - r_bot) / height).atan();
+            Some(SurfaceRef::new(
+                m.add_surface(AnalyticSurface::cone(Vec3::new(0.0, 0.0, -hz), Vec3::Z, r_bot, semi)),
+                true,
+            ))
+        } else {
+            let semi = ((r_bot - r_top) / height).atan();
+            Some(SurfaceRef::new(
+                m.add_surface(AnalyticSurface::cone(Vec3::new(0.0, 0.0, hz), -Vec3::Z, r_top, semi)),
+                true,
+            ))
+        }
+    } else {
+        None
+    };
     for i in 0..segs {
         let j = (i + 1) % segs;
-        m.add_face(
+        let fi = m.add_face(
             smallvec![bot_ring[i], bot_ring[j], top_ring[j], top_ring[i]],
             op_id,
             Some("side"),
         );
+        if let Some(sr) = side_surf {
+            m.faces[fi].surface = Some(sr);
+        } else {
+            tag_planar_face(&mut m, fi);
+        }
     }
     let bot_rev: smallvec::SmallVec<[usize; 4]> = bot_ring.iter().rev().copied().collect();
-    m.add_face(bot_rev, op_id, Some("bottom"));
+    let fb = m.add_face(bot_rev, op_id, Some("bottom"));
+    let sb = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, -hz), -Vec3::Z));
+    m.faces[fb].surface = Some(SurfaceRef::new(sb, true));
     let top_f: smallvec::SmallVec<[usize; 4]> = top_ring.iter().copied().collect();
-    m.add_face(top_f, op_id, Some("top"));
+    let ft = m.add_face(top_f, op_id, Some("top"));
+    let st = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, hz), Vec3::Z));
+    m.faces[ft].surface = Some(SurfaceRef::new(st, true));
     m
 }
 
@@ -156,6 +241,13 @@ pub fn make_sphere(radius: f64, u_segs: usize, v_segs: usize, op_id: u32) -> Pol
         let j = (iu + 1) % u_segs;
         m.add_face(smallvec![north, rings[last][iu], rings[last][j]], op_id, Some("surface"));
     }
+    if u_segs >= MIN_ANALYTIC_CURVED_SEGS && v_segs >= 8 {
+        let sid = m.add_surface(AnalyticSurface::sphere(Vec3::ZERO, radius));
+        let sr = SurfaceRef::new(sid, true);
+        for f in &mut m.faces {
+            f.surface = Some(sr);
+        }
+    }
     m
 }
 
@@ -192,6 +284,13 @@ pub fn make_torus(major_r: f64, minor_r: f64, major_segs: usize, minor_segs: usi
         }
     }
     m.ensure_outward_winding();
+    if major_segs >= MIN_ANALYTIC_CURVED_SEGS && minor_segs >= 12 && major_r > minor_r + 1e-9 {
+        let sid = m.add_surface(AnalyticSurface::torus(Vec3::ZERO, Vec3::Z, major_r, minor_r));
+        let sr = SurfaceRef::new(sid, true);
+        for f in &mut m.faces {
+            f.surface = Some(sr);
+        }
+    }
     m
 }
 
@@ -260,31 +359,74 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
 
     let n = rings.len();
     let seg_count = if closed_loop { n } else { n - 1 };
+    let mut band_faces: Vec<(usize, usize, Vec<usize>)> = Vec::with_capacity(seg_count);
     for i in 0..seg_count {
         let ni = (i + 1) % n;
+        let mut faces_i = Vec::with_capacity(segs);
         match (&rings[i], &rings[ni]) {
             (Ring::Pole(_), Ring::Pole(_)) => {}
             (Ring::Pole(p), Ring::Circle(c)) => {
                 for j in 0..segs {
                     let nj = (j + 1) % segs;
-                    m.add_face(smallvec![*p, c[nj], c[j]], op_id, Some("cap"));
+                    faces_i.push(m.add_face(smallvec![*p, c[nj], c[j]], op_id, Some("cap")));
                 }
             }
             (Ring::Circle(c), Ring::Pole(p)) => {
                 for j in 0..segs {
                     let nj = (j + 1) % segs;
-                    m.add_face(smallvec![c[j], c[nj], *p], op_id, Some("cap"));
+                    faces_i.push(m.add_face(smallvec![c[j], c[nj], *p], op_id, Some("cap")));
                 }
             }
             (Ring::Circle(c0), Ring::Circle(c1)) => {
                 for j in 0..segs {
                     let nj = (j + 1) % segs;
-                    m.add_face(smallvec![c0[j], c0[nj], c1[nj], c1[j]], op_id, Some("profile"));
+                    faces_i.push(m.add_face(smallvec![c0[j], c0[nj], c1[nj], c1[j]], op_id, Some("profile")));
+                }
+            }
+        }
+        if !faces_i.is_empty() {
+            band_faces.push((i, ni, faces_i));
+        }
+    }
+    m.ensure_outward_winding();
+    if segs >= MIN_ANALYTIC_CURVED_SEGS {
+        for (i, ni, fis) in band_faces {
+            let (r0, z0) = pts[i];
+            let (r1, z1) = pts[ni];
+            let dz = z1 - z0;
+            let dr = r1 - r0;
+            let surf_opt = if dz.abs() <= 1e-9 {
+                let n0 = m.face_normal(fis[0]);
+                let nz = if n0.z >= 0.0 { Vec3::Z } else { -Vec3::Z };
+                Some(AnalyticSurface::plane(Vec3::new(0.0, 0.0, z0), nz))
+            } else if dr.abs() <= 1e-9 && r0 > 1e-7 {
+                Some(AnalyticSurface::cylinder(Vec3::ZERO, Vec3::Z, r0))
+            } else if dz.abs() > 1e-9 && dr.abs() > 1e-9 {
+                let semi = (dr.abs() / dz.abs()).atan();
+                if r1 > r0 {
+                    let axis = if dz > 0.0 { Vec3::Z } else { -Vec3::Z };
+                    Some(AnalyticSurface::cone(Vec3::new(0.0, 0.0, z0), axis, r0, semi))
+                } else {
+                    let axis = if dz > 0.0 { -Vec3::Z } else { Vec3::Z };
+                    Some(AnalyticSurface::cone(Vec3::new(0.0, 0.0, z1), axis, r1, semi))
+                }
+            } else {
+                None
+            };
+            if let Some(surf) = surf_opt {
+                if surf.is_valid() {
+                    let c0 = m.face_centroid(fis[0]);
+                    let fn0 = m.face_normal(fis[0]);
+                    let same_sense = fn0.dot(surf.unit_normal(c0)) >= 0.0;
+                    let sid = m.add_surface(surf);
+                    let sr = SurfaceRef::new(sid, same_sense);
+                    for fi in fis {
+                        m.faces[fi].surface = Some(sr);
+                    }
                 }
             }
         }
     }
-    m.ensure_outward_winding();
     Ok(m)
 }
 
@@ -337,8 +479,10 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
     let rings = add_sweep_rings(&mut m, points, closed, Vec3::Y, "tube", &|_| circle.clone())?;
 
     let seg_count = if closed { n } else { n - 1 };
+    let mut seg_face_ranges: Vec<(usize, usize, Vec3, Vec3)> = Vec::with_capacity(seg_count);
     for i in 0..seg_count {
         let ni = (i + 1) % n;
+        let f_start = m.faces.len();
         for j in 0..ring_segs {
             let nj = (j + 1) % ring_segs;
             m.add_face(
@@ -347,20 +491,48 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
                 Some("tube"),
             );
         }
+        let axis = (points[ni] - points[i]).normalized();
+        seg_face_ranges.push((f_start, m.faces.len(), points[i], axis));
     }
-    if !closed {
+    let cap_start_fi = if !closed {
         // Wall faces traverse rings[0] in reverse (nj -> j) and rings[n-1] forward (j -> nj),
         // so start_cap must traverse forward (j -> nj) and end_cap reverse (nj -> j) for consistent manifold winding.
         let start_cap: smallvec::SmallVec<[usize; 4]> = rings[0].iter().copied().collect();
-        m.add_face(start_cap, op_id, Some("cap_start"));
+        let fs = m.add_face(start_cap, op_id, Some("cap_start"));
         let end_cap: smallvec::SmallVec<[usize; 4]> = rings[n - 1].iter().rev().copied().collect();
-        m.add_face(end_cap, op_id, Some("cap_end"));
-    }
+        let fe = m.add_face(end_cap, op_id, Some("cap_end"));
+        Some((fs, fe))
+    } else {
+        None
+    };
     m.ensure_outward_winding();
     if crate::boolean::has_self_intersections(&m) {
         return Err(format!(
             "tube: sweep self-intersects (the path folds back or turns tighter than radius {radius} allows; widen the turn or reduce r)"
         ));
+    }
+    // Tag each straight cylindrical tube segment (exact even across mitered elbow joints!) and planar caps.
+    // `tube()` defaults to `segs=12` in Forma-Pipe, so lift any circular ring with >= 12 sides.
+    if ring_segs >= 12 {
+        for (f_start, f_end, orig, axis) in seg_face_ranges {
+            if axis.len_sq() > 0.5 {
+                let sid = m.add_surface(AnalyticSurface::cylinder(orig, axis, radius));
+                let sr = SurfaceRef::new(sid, true);
+                for face in &mut m.faces[f_start..f_end] {
+                    face.surface = Some(sr);
+                }
+            }
+        }
+    }
+    if let Some((fs, fe)) = cap_start_fi {
+        for fi in [fs, fe] {
+            let fnrm = m.face_normal(fi);
+            if fnrm.len_sq() > 0.5 {
+                let p0 = m.verts[m.faces[fi].verts[0]];
+                let sid = m.add_surface(AnalyticSurface::plane(p0, fnrm));
+                m.faces[fi].surface = Some(SurfaceRef::new(sid, true));
+            }
+        }
     }
     Ok(m)
 }
@@ -391,6 +563,67 @@ pub fn make_arc_tube(
         return Err("arc_tube requires non-zero angular span".into());
     }
     let arc_segs = arc_segs.clamp(4, 128);
+    let ring_segs = ring_segs.clamp(6, 64);
+
+    // Exact circular arc in XZ plane -> build directly on the true torus surface so vertices sit
+    // on `TOROIDAL_SURFACE(center, +Y, rx, tube_r)` with exact circular planar end caps.
+    let major_r = rx.abs();
+    let span_deg = (end_deg - start_deg).abs();
+    if (rx - rz).abs() <= 1e-6 * major_r.max(1.0)
+        && major_r > tube_r * 1.001
+        && span_deg < 360.0 - 1e-3
+    {
+        let mut m = PolyMesh::new();
+        let mut rings: Vec<Vec<usize>> = Vec::with_capacity(arc_segs + 1);
+        for i in 0..=arc_segs {
+            let u = (start_deg + (end_deg - start_deg) * (i as f64) / (arc_segs as f64)).to_radians();
+            let (su, cu) = u.sin_cos();
+            let rad_dir = Vec3::new(cu, 0.0, su);
+            let ring_c = center + rad_dir * major_r;
+            let mut ring = Vec::with_capacity(ring_segs);
+            for j in 0..ring_segs {
+                let v = 2.0 * PI * (j as f64) / (ring_segs as f64);
+                let (sv, cv) = v.sin_cos();
+                let p = ring_c + rad_dir * (tube_r * cv) + Vec3::Y * (tube_r * sv);
+                ring.push(m.add_vert(p));
+            }
+            rings.push(ring);
+        }
+        let wall_start = m.faces.len();
+        for i in 0..arc_segs {
+            for j in 0..ring_segs {
+                let nj = (j + 1) % ring_segs;
+                m.add_face(
+                    smallvec![rings[i][j], rings[i + 1][j], rings[i + 1][nj], rings[i][nj]],
+                    op_id,
+                    Some("tube"),
+                );
+            }
+        }
+        let wall_end = m.faces.len();
+        let start_cap: smallvec::SmallVec<[usize; 4]> = rings[0].iter().copied().collect();
+        let fs = m.add_face(start_cap, op_id, Some("cap_start"));
+        let end_cap: smallvec::SmallVec<[usize; 4]> = rings[arc_segs].iter().rev().copied().collect();
+        let fe = m.add_face(end_cap, op_id, Some("cap_end"));
+        m.ensure_outward_winding();
+        if arc_segs >= 12 && ring_segs >= 12 {
+            let sid = m.add_surface(AnalyticSurface::torus(center, Vec3::Y, major_r, tube_r));
+            let sr = SurfaceRef::new(sid, true);
+            for face in &mut m.faces[wall_start..wall_end] {
+                face.surface = Some(sr);
+            }
+        }
+        for fi in [fs, fe] {
+            let fnrm = m.face_normal(fi);
+            if fnrm.len_sq() > 0.5 {
+                let p0 = m.verts[m.faces[fi].verts[0]];
+                let sid = m.add_surface(AnalyticSurface::plane(p0, fnrm));
+                m.faces[fi].surface = Some(SurfaceRef::new(sid, true));
+            }
+        }
+        return Ok(m);
+    }
+
     let mut pts = Vec::with_capacity(arc_segs + 1);
     for i in 0..=arc_segs {
         let t = (start_deg + (end_deg - start_deg) * (i as f64) / (arc_segs as f64)).to_radians();
@@ -440,6 +673,14 @@ pub fn make_extrude_2d(pts_2d: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> R
     let top_f: smallvec::SmallVec<[usize; 4]> = top.iter().copied().collect();
     m.add_face(top_f, op_id, Some("top"));
     m.ensure_outward_winding();
+    for fi in 0..m.faces.len() {
+        let fnrm = m.face_normal(fi);
+        if fnrm.len_sq() > 0.5 {
+            let p0 = m.verts[m.faces[fi].verts[0]];
+            let sid = m.add_surface(AnalyticSurface::plane(p0, fnrm));
+            m.faces[fi].surface = Some(SurfaceRef::new(sid, true));
+        }
+    }
     Ok(m)
 }
 
@@ -467,16 +708,45 @@ pub fn make_pipe(r_out: f64, r_in: f64, height: f64, segs: usize, op_id: u32) ->
         ib.push(m.add_vert(Vec3::new(r_in * c, r_in * s, -hz)));
         it.push(m.add_vert(Vec3::new(r_in * c, r_in * s, hz)));
     }
+    let s_top = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, hz), Vec3::Z));
+    let s_bot = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, -hz), -Vec3::Z));
+    let (outer_sr, inner_sr) = if segs >= MIN_ANALYTIC_CURVED_SEGS {
+        let so = m.add_surface(AnalyticSurface::cylinder(Vec3::ZERO, Vec3::Z, r_out));
+        let si = m.add_surface(AnalyticSurface::cylinder(Vec3::ZERO, Vec3::Z, r_in));
+        (Some(SurfaceRef::new(so, true)), Some(SurfaceRef::new(si, false)))
+    } else {
+        (None, None)
+    };
     for i in 0..segs {
         let j = (i + 1) % segs;
         // Outer wall (outward normal)
-        m.add_face(smallvec![ob[i], ob[j], ot[j], ot[i]], op_id, Some("side"));
+        let fo = m.add_face(smallvec![ob[i], ob[j], ot[j], ot[i]], op_id, Some("side"));
+        if let Some(sr) = outer_sr {
+            m.faces[fo].surface = Some(sr);
+        } else {
+            let n = m.face_normal(fo);
+            if n.len_sq() > 0.5 {
+                let sid = m.add_surface(AnalyticSurface::plane(m.verts[ob[i]], n));
+                m.faces[fo].surface = Some(SurfaceRef::new(sid, true));
+            }
+        }
         // Inner bore (inward normal toward Z axis)
-        m.add_face(smallvec![ib[j], ib[i], it[i], it[j]], op_id, Some("bore"));
+        let fi = m.add_face(smallvec![ib[j], ib[i], it[i], it[j]], op_id, Some("bore"));
+        if let Some(sr) = inner_sr {
+            m.faces[fi].surface = Some(sr);
+        } else {
+            let n = m.face_normal(fi);
+            if n.len_sq() > 0.5 {
+                let sid = m.add_surface(AnalyticSurface::plane(m.verts[ib[j]], n));
+                m.faces[fi].surface = Some(SurfaceRef::new(sid, true));
+            }
+        }
         // Top annulus (+Z normal)
-        m.add_face(smallvec![ot[i], ot[j], it[j], it[i]], op_id, Some("top"));
+        let ft = m.add_face(smallvec![ot[i], ot[j], it[j], it[i]], op_id, Some("top"));
+        m.faces[ft].surface = Some(SurfaceRef::new(s_top, true));
         // Bottom annulus (-Z normal)
-        m.add_face(smallvec![ob[j], ob[i], ib[i], ib[j]], op_id, Some("bottom"));
+        let fb = m.add_face(smallvec![ob[j], ob[i], ib[i], ib[j]], op_id, Some("bottom"));
+        m.faces[fb].surface = Some(SurfaceRef::new(s_bot, true));
     }
     m.ensure_outward_winding();
     Ok(m)
@@ -897,11 +1167,18 @@ pub fn make_thread(
     segs_per_turn: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
-    if r_minor <= 1e-5 || r_major <= r_minor + 1e-5 {
-        return Err("thread requires 0 < r_minor < r_major".into());
+    if !r_minor.is_finite()
+        || !r_major.is_finite()
+        || r_minor <= 1e-5
+        || r_major <= r_minor + 1e-5
+    {
+        return Err("thread requires finite 0 < r_minor < r_major".into());
     }
-    if pitch <= 1e-5 || turns <= 0.25 {
-        return Err("thread requires pitch > 0 and turns > 0.25".into());
+    if !pitch.is_finite() || !turns.is_finite() || pitch <= 1e-5 || turns <= 0.25 {
+        return Err("thread requires finite pitch > 0 and turns > 0.25".into());
+    }
+    if !(pitch * turns).is_finite() || pitch * turns > 1e9 || r_major > 1e9 {
+        return Err("thread dimensions exceed finite geometric bounds".into());
     }
     let segs = segs_per_turn.clamp(12, 96);
     let height = pitch * turns;
@@ -980,6 +1257,15 @@ pub fn make_sweep(
     if path.len() < 2 {
         return Err("sweep requires a 3D path with at least 2 points".into());
     }
+    if profile_2d
+        .iter()
+        .any(|&(x, y)| !x.is_finite() || !y.is_finite())
+    {
+        return Err("sweep profile contains non-finite coordinates".into());
+    }
+    if path.iter().any(|p| !p.is_finite()) {
+        return Err("sweep path contains non-finite coordinates".into());
+    }
     // Ensure CCW profile in 2D
     let mut area2 = 0.0;
     let np = profile_2d.len();
@@ -987,6 +1273,9 @@ pub fn make_sweep(
         let (x0, y0) = profile_2d[i];
         let (x1, y1) = profile_2d[(i + 1) % np];
         area2 += x0 * y1 - x1 * y0;
+    }
+    if !area2.is_finite() || area2.abs() <= 1e-12 {
+        return Err("sweep requires a non-degenerate 2D profile with non-zero area".into());
     }
     let prof: Vec<(f64, f64)> = if area2 < 0.0 {
         profile_2d.iter().rev().copied().collect()

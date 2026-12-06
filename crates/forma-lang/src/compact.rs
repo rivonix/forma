@@ -6,18 +6,26 @@ use forma_core::selector::{EdgeSelector, FaceSelector};
 use forma_core::{PolyMesh, Scene};
 
 fn parse_f(s: &str, line: usize) -> Result<f64, String> {
+    // `inf`, `nan` and `1e999` parse as f64 too: a non-finite operand or result is an error, not a value.
+    let finite = |v: f64| {
+        if v.is_finite() {
+            Ok(v)
+        } else {
+            Err(format!("line {line}: non-finite number '{s}'"))
+        }
+    };
     // Support simple literal ratios and products like `2.0/3` or `0.5*2`.
     if let Ok(v) = s.parse::<f64>() {
-        return Ok(v);
+        return finite(v);
     }
     if let Some((a, b)) = s.split_once('/') {
         if let (Ok(x), Ok(y)) = (a.parse::<f64>(), b.parse::<f64>()) {
-            return Ok(x / y);
+            return finite(finite(x)? / finite(y)?);
         }
     }
     if let Some((a, b)) = s.split_once('*') {
         if let (Ok(x), Ok(y)) = (a.parse::<f64>(), b.parse::<f64>()) {
-            return Ok(x * y);
+            return finite(finite(x)? * finite(y)?);
         }
     }
     Err(format!("line {line}: expected number, got '{s}'"))
@@ -233,10 +241,12 @@ fn parse_prim(
         match tokens[idx] {
             "ax" => {
                 idx += 1;
-                if idx < tokens.len() {
-                    axis = tokens[idx].chars().next().unwrap_or('z');
-                    idx += 1;
+                match tokens.get(idx) {
+                    Some(t) if is_axis_tok(t) => axis = t.chars().next().unwrap(),
+                    Some(t) => return Err(format!("line {line}: ax: invalid axis '{t}' (usage: ax x|y|z)")),
+                    None => return Err(format!("line {line}: ax requires x|y|z")),
                 }
+                idx += 1;
             }
             "rot" => {
                 if idx + 4 > tokens.len() {
