@@ -1,24 +1,24 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/forma-core",
-    "crates/forma-lang",
-    "crates/forma-cli",
-    "crates/forma-mcp",
-    "crates/forma-server",
-    "crates/forma-wasm",
-    "crates/forma-print",
-    "crates/forma-cad",
+    "crates/sculta-core",
+    "crates/sculta-lang",
+    "crates/sculta-cli",
+    "crates/sculta-mcp",
+    "crates/sculta-server",
+    "crates/sculta-wasm",
+    "crates/sculta-print",
+    "crates/sculta-cad",
 ]
 default-members = [
-    "crates/forma-core",
-    "crates/forma-lang",
-    "crates/forma-cli",
-    "crates/forma-mcp",
+    "crates/sculta-core",
+    "crates/sculta-lang",
+    "crates/sculta-cli",
+    "crates/sculta-mcp",
 ]
 
 [workspace.package]
-version = "0.4.5"
+version = "0.4.6"
 edition = "2021"
 rust-version = "1.82"
 license = "GPL-3.0-or-later"
@@ -50,11 +50,18 @@ wildcard_imports = "warn"
 dbg_macro = "warn"
 todo = "warn"
 
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [profile.wasm-release]
 inherits = "release"
 opt-level = "z"
 lto = true
 codegen-units = 1
+panic = "abort"
 strip = true
 
 [profile.static-release]
