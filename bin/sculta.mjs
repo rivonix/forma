@@ -62,7 +62,7 @@ function usageErr(msg) {
 
 function requireVal(args, i, flag, hint) {
   const value = args[i + 1];
-  if (value === undefined || /^(?:--|-[A-Za-z]$)/.test(value)) {
+  if (value === undefined || value.trim() === "" || /^(?:--|-[A-Za-z]$)/.test(value)) {
     usageErr(`${flag} requires ${hint}`);
   }
   return value;
@@ -236,6 +236,7 @@ async function main() {
     }
   }
 
+  if (inFile === "") usageErr("empty input path (use - for stdin)");
   if (cmd === "render" && !renderPath) {
     usageErr("'sculta render' requires '--out preview.png'");
   }
@@ -266,6 +267,22 @@ async function main() {
     if (smoothDeg !== null) exportDefaults.push(smoothDeg > 0 ? `smooth(${Math.min(smoothDeg, 180)})` : "flat()");
     if (exportDefaults.length > 0) session.eval(exportDefaults.join("\n") + "\n", { dialect: "pipe", strict });
     const obs = session.eval(src, { dialect, strict });
+
+    // Ask the engine for its format-specific diagnostic before opening any file.
+    // This preserves JSON errors and conversion hints (e.g. FBX via GLB).
+    if (outPaths.length > 1) {
+      const supported = new Set(["glb", "obj", "stl", "3mf", "step", "stp", "svg", "png", "blend"]);
+      for (const path of outPaths) {
+        const ext = extname(path).slice(1).toLowerCase();
+        if (supported.has(ext)) continue;
+        try {
+          if (exportScene) session.exportSceneBytes(ext);
+          else session.exportBytes(ext);
+        } catch (err) {
+          throw new Error(`${path}: ${err.message}`);
+        }
+      }
+    }
 
     const partCount = Object.keys(obs.parts ?? {}).length;
     const instMatch = /\binsts=(\d+)/.exec(obs.text ?? "");

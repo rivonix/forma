@@ -3035,6 +3035,32 @@ pub(crate) fn write_named_blend_with_unit(
     write_blend_from_glb_bytes(&glb_bytes, path)
 }
 
+const MESH_FILE_FORMATS: &[&str] = &[
+    "glb", "obj", "stl", "3mf", "step", "stp",
+    #[cfg(not(target_arch = "wasm32"))]
+    "blend",
+];
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SCENE_FILE_FORMATS: &[&str] = &[
+    "glb", "blend", "obj", "3mf", "stl", "step", "stp", "png", "svg",
+];
+
+/// Check a native mesh or scene file extension without opening the output path.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn validate_export_path(path: &Path, scene: bool) -> Result<(), String> {
+    let (kind, formats) = if scene {
+        ("scene export", SCENE_FILE_FORMATS)
+    } else {
+        ("export", MESH_FILE_FORMATS)
+    };
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    if formats.iter().any(|fmt| fmt.eq_ignore_ascii_case(ext)) {
+        Ok(())
+    } else {
+        Err(unsupported_export_extension(kind, ext, formats))
+    }
+}
+
 /// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp, and .blend on native),
 /// treating model coordinates as metres.
 pub fn export_mesh(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
@@ -3066,12 +3092,6 @@ pub(crate) fn export_mesh_with_name(
         "step" | "stp" => write_step_with_unit(mesh, path, unit),
         #[cfg(not(target_arch = "wasm32"))]
         "blend" => write_named_blend_with_unit(mesh, path, unit, name),
-        _ => {
-            #[cfg(not(target_arch = "wasm32"))]
-            let supported = &["glb", "obj", "stl", "3mf", "step", "stp", "blend"];
-            #[cfg(target_arch = "wasm32")]
-            let supported = &["glb", "obj", "stl", "3mf", "step", "stp"];
-            Err(unsupported_export_extension("export", &ext, supported))
-        }
+        _ => Err(unsupported_export_extension("export", &ext, MESH_FILE_FORMATS)),
     }
 }

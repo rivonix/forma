@@ -1,6 +1,6 @@
 # CLI reference (sculta and sculta)
 
-Sculta ships two command-line executables backed by the same `sculta-lang` and `sculta-core` crates (`v0.4.6`):
+Sculta ships two command-line executables backed by the same `sculta-lang` and `sculta-core` crates (`v0.4.7`):
 
 - `sculta`: native Rust binary compiled from `crates/sculta-cli/src/main.rs`.
 - `sculta` (alias `sculta` inside the npm package): Node.js (`>=18.0.0`) WebAssembly wrapper at `bin/sculta.mjs`.
@@ -16,7 +16,7 @@ Sculta ships two command-line executables backed by the same `sculta-lang` and `
 | `inspect` | Yes | No | Inspect invariants and features of a mesh file. |
 | `spec` | Yes | Yes | Print the compiled `Sculta-Pipe` or `Sculta-DSL` specification, a progressive `--topic` spec, or the `--gbnf` grammar. |
 | `mcp` | Separate binary (`sculta-mcp`) | Yes (`sculta mcp` / `sculta-mcp`) | Start the stdio JSON-RPC 2.0 MCP server. |
-| `version` / `--version` / `-V` | Yes | Yes | Print the CLI version string (`sculta 0.4.6`). |
+| `version` / `--version` / `-V` | Yes | Yes | Print the CLI version string (`sculta 0.4.7`). |
 | `help` / `--help` / `-h` | Yes | Yes | Print usage summary. |
 
 Run `sculta help <subcommand>` or `sculta <subcommand> --help` (also `-h`) for focused usage.
@@ -97,7 +97,7 @@ Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to chec
 | `SELF_INTERSECTION` | warn | Faces of one shell pass through each other. |
 | `PART_INTERSECTION` | warn | Two parts interpenetrate (contact kind `INTERSECTING`). |
 | `GRAZING_GAP` | warn | Two parts do not touch but are closer than 0.03% / 0.05% / 0.05% of the diagonal of their joint bbox, or than `--contact-tolerance LEN` when given (contact kind `NEAR_GAP`). |
-| `CONTACT_CHECK_INCOMPLETE` | warn | The contact check reached its budget of 4,096 part pairs, so some pairs were not checked. Reported on `scene`. |
+| `CONTACT_CHECK_INCOMPLETE` | warn | More than 4,096 candidate pairs need contact checks. The warning on `scene` reports how many were checked and skipped. “At least” marks a lower bound when counting stops early. With `--report-disjoint`, every pair counts and the total is exact. |
 | `SCULTA_BOOLEAN_APPROXIMATE` | warn | A Boolean operation in the scene history used a shifted tool. The shift distance does not bound the error in the result. Reported on `scene`. |
 | `EMPTY_SCENE` | warn | The scene has no part or instance to check. `eval --critique` omits this warning because the observation already says `parts=0`. |
 

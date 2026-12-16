@@ -1123,7 +1123,7 @@ impl Scene {
                 crate::export::unsupported_export_extension(
                     "scene export",
                     &ext,
-                    &["glb", "blend", "obj", "3mf", "stl", "step", "stp", "png", "svg"],
+                    crate::export::SCENE_FILE_FORMATS,
                 ),
             )),
         }
@@ -2678,22 +2678,39 @@ impl Scene {
                 |t| t.max(1e-12),
             )
         };
+        const PAIR_BUDGET: usize = 4096;
+        const COUNT_PROBE_LIMIT: usize = 65_536;
         let mut candidate_pairs: Vec<(usize, usize)> = Vec::new();
-        let mut incomplete = false;
-        let mut remaining = 4096usize;
+        let mut skipped = 0u64;
+        let mut count_probes = 0;
+        let mut truncated = false;
         'pairs: for (i, a) in entries.iter().enumerate() {
             for (offset, b) in entries[i + 1..].iter().enumerate() {
+                // After the first skipped candidate, bound the work spent on the
+                // diagnostic, including comparisons that reject a pair.
+                if skipped > 0 {
+                    if count_probes == COUNT_PROBE_LIMIT {
+                        truncated = true;
+                        break 'pairs;
+                    }
+                    count_probes += 1;
+                }
                 if b.bounds.min.x > a.bounds.max.x + margin {
                     break;
                 }
                 if !opts.report_disjoint && !a.bounds.overlaps(&b.bounds, margin) {
                     continue;
                 }
-                if remaining == 0 {
-                    incomplete = true;
-                    break 'pairs;
+                if candidate_pairs.len() == PAIR_BUDGET {
+                    if opts.report_disjoint {
+                        // Every unordered pair qualifies, even outside the near window.
+                        let n = entries.len() as u64;
+                        skipped = n * (n - 1) / 2 - PAIR_BUDGET as u64;
+                        break 'pairs;
+                    }
+                    skipped += 1;
+                    continue;
                 }
-                remaining -= 1;
                 let j = i + 1 + offset;
                 if a.name <= b.name {
                     candidate_pairs.push((i, j));
@@ -2745,13 +2762,18 @@ impl Scene {
                 ContactKind::FlushContact | ContactKind::Disjoint => {}
             }
         }
-        if incomplete {
+        if skipped > 0 {
+            let counts = if truncated {
+                format!("{PAIR_BUDGET} candidate pairs checked, at least {skipped} skipped")
+            } else {
+                let total = PAIR_BUDGET as u64 + skipped;
+                format!("{PAIR_BUDGET} of {total} candidate pairs checked, {skipped} skipped")
+            };
             findings.push(LintFinding {
                 severity: LintSeverity::Warn,
                 code: "CONTACT_CHECK_INCOMPLETE".into(),
                 part: "scene".into(),
-                message: "contact check reached its pair budget; some pairs were not checked"
-                    .into(),
+                message: format!("contact check reached its pair budget ({counts})"),
             });
         }
 

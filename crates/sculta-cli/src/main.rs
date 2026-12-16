@@ -650,6 +650,17 @@ fn main() {
                 }
                 process::exit(1);
             };
+            // Reject an unsupported later format before replacing any earlier output.
+            if out_paths.len() > 1 {
+                for out in &out_paths {
+                    if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+                        continue; // CLI previews use the renderer, even for single parts.
+                    }
+                    if let Err(err) = sculta_core::export::validate_export_path(out, export_scene) {
+                        fail_output(format!("{}: {err}", out.display()));
+                    }
+                }
+            }
             for out in out_paths.iter().chain(render_path.iter()) {
                 if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
                     let res = if let Some(ref path) = camera_path {

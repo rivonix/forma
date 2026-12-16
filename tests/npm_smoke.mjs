@@ -387,6 +387,20 @@ section(flange, 0.0)
   for (const p of [multiSceneGlb, multiScene3mf, multiSceneStl, multiSceneStep]) {
     assert.ok(statSync(p).size > 200, `CLI --scene export empty: ${p}`);
   }
+  const preserved = join(tmp, "existing.GLB");
+  writeFileSync(preserved, "previous export");
+  for (const flags of [[], ["--scene"]]) {
+    for (const bad of ["unsupported.fbx", "no-extension"]) {
+      const path = join(tmp, bad);
+      const result = spawnSync(process.execPath, [cli, "eval", ...flags, "--json", "-o", preserved, "-o", path], boxInput);
+      assert.equal(result.status, 1);
+      const { error } = JSON.parse(result.stdout);
+      assert.ok(error.includes(path));
+      if (bad.endsWith(".fbx")) assert.match(error, /\.glb/);
+      assert.equal(readFileSync(preserved, "utf8"), "previous export");
+      assert.equal(existsSync(path), false);
+    }
+  }
   const skipped = join(tmp, "skipped.glb");
   const empty = spawnSync(process.execPath, [cli, "eval", "--out", skipped, "-o", "bad.stl,"], boxInput);
   assert.equal(empty.status, 2);
@@ -447,6 +461,15 @@ section(flange, 0.0)
     badFlagCode = err.status;
   }
   assert.equal(badFlagCode, 2, "unknown flag must exit with code 2");
+
+  // Empty shell substitutions must not disable previews or silently read stdin.
+  const untouched = join(tmp, "blank-option.stl");
+  for (const args of [["--render", ""], ["--draw", " "], [""], ["--", ""]]) {
+    const result = spawnSync(process.execPath, [cli, "eval", "-o", untouched, ...args], boxInput);
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, /requires|empty input path/);
+    assert.equal(existsSync(untouched), false);
+  }
 
   // An absent option value must not consume the next option.
   const missingOutPath = spawnSync(process.execPath, [cli, "eval", "--out", "--json"], boxInput);
@@ -617,6 +640,13 @@ section(flange, 0.0)
 
   // Issue #58: --scene renders & draws all named parts, and --view selects single-angle camera
   const twoPartCode = "a = box(1, 1, 1)\nb = sphere(0.5) | move(3, 0, 0)\n";
+  const conflicting = { part: "a", scene: true };
+  const conflict = /Choose 'part' or 'scene=true'/;
+  await assert.rejects(exportMesh(twoPartCode, "glb", conflicting), conflict);
+  await assert.rejects(renderPng(twoPartCode, 128, conflicting), conflict);
+  await assert.rejects(drawSvg(twoPartCode, conflicting), conflict);
+  assert.ok((await exportMesh(twoPartCode, "glb", { part: "a" })).length > 0);
+  assert.ok((await exportMesh(twoPartCode, "glb", { scene: true })).length > 0);
   const singlePng = join(tmp, "single.png");
   const singleSvg = join(tmp, "single.svg");
   const scenePng = join(tmp, "scene.png");
