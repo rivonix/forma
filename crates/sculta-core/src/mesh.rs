@@ -575,6 +575,18 @@ pub struct EdgeAdjacency {
     pub directed_counts: HashMap<(usize, usize), usize>,
 }
 
+/// Non-mutating plan for joining two adjacent triangles into one convex quad.
+///
+/// The shared diagonal's endpoints sit at indices `0` and `2` of [`Self::verts`]
+/// and [`Self::corners`]. Each corner address `(face_index, corner_index)` indexes
+/// into [`PolyMesh::faces`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanarTriangleJoin {
+    pub faces: [usize; 2],
+    pub verts: [usize; 4],
+    pub corners: [(usize, usize); 4],
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolyMesh {
     pub verts: Vec<Vec3>,
@@ -800,6 +812,128 @@ impl PolyMesh {
         } else {
             anchors.push(anchor);
         }
+    }
+
+    /// Plan deterministic, disjoint, angle-limited joins of adjacent selected triangles into
+    /// convex quads without mutating this mesh.
+    ///
+    /// Two selected triangles sharing a manifold edge are eligible when they have the same
+    /// `mat_id`, compatible corner UVs across the shared edge (both empty or matching within
+    /// `1e-6`), opposite directed edge winding, a convex quad boundary, and a dihedral angle
+    /// strictly less than `max_angle_rad`.
+    ///
+    /// # Errors
+    /// Returns an error if `max_angle_rad` is negative or non-finite, or if any face index in
+    /// `faces` is out of range.
+    pub fn planar_triangle_joins(
+        &self,
+        faces: &[usize],
+        max_angle_rad: f64,
+    ) -> Result<Vec<PlanarTriangleJoin>, String> {
+        if !max_angle_rad.is_finite() || max_angle_rad < 0.0 {
+            return Err(format!(
+                "planar_triangle_joins: max_angle_rad must be finite and >= 0 (got {max_angle_rad})"
+            ));
+        }
+        let nf = self.faces.len();
+        let mut selected = vec![false; nf];
+        for &fi in faces {
+            if fi >= nf {
+                return Err(format!(
+                    "planar_triangle_joins: face index {fi} out of range (mesh has {nf} faces)"
+                ));
+            }
+            selected[fi] = true;
+        }
+        if max_angle_rad == 0.0 || faces.len() < 2 {
+            return Ok(Vec::new());
+        }
+
+        let adj = self.build_adjacency();
+        let mut candidates: Vec<(f64, PlanarTriangleJoin)> = Vec::new();
+        for inc in adj.edge_faces.values() {
+            if inc.len() != 2 {
+                continue;
+            }
+            let (f0, f1) = if inc[0] < inc[1] {
+                (inc[0], inc[1])
+            } else {
+                (inc[1], inc[0])
+            };
+            if !selected[f0] || !selected[f1] {
+                continue;
+            }
+            let face0 = &self.faces[f0];
+            let face1 = &self.faces[f1];
+            if face0.verts.len() != 3 || face1.verts.len() != 3 || face0.mat_id != face1.mat_id {
+                continue;
+            }
+            let t0 = [face0.verts[0], face0.verts[1], face0.verts[2]];
+            let t1 = [face1.verts[0], face1.verts[1], face1.verts[2]];
+            if t0.iter().chain(&t1).any(|&vi| vi >= self.verts.len()) {
+                continue;
+            }
+            let uv_buf: Option<[[f32; 2]; 6]> = match (face0.uvs.len(), face1.uvs.len()) {
+                (0, 0) => None,
+                (3, 3) => Some([
+                    face0.uvs[0],
+                    face0.uvs[1],
+                    face0.uvs[2],
+                    face1.uvs[0],
+                    face1.uvs[1],
+                    face1.uvs[2],
+                ]),
+                _ => continue,
+            };
+            let Some((qv, qc)) = crate::import::merge_glb_quad_tris(
+                &self.verts,
+                uv_buf.as_ref().map(|b| b.as_slice()),
+                t0,
+                [0, 1, 2],
+                t1,
+                [3, 4, 5],
+            ) else {
+                continue;
+            };
+            let n0 = (self.verts[t0[1]] - self.verts[t0[0]])
+                .cross(self.verts[t0[2]] - self.verts[t0[0]])
+                .normalized();
+            let n1 = (self.verts[t1[1]] - self.verts[t1[0]])
+                .cross(self.verts[t1[2]] - self.verts[t1[0]])
+                .normalized();
+            let angle = n0.dot(n1).clamp(-1.0, 1.0).acos();
+            if !angle.is_finite() || angle >= max_angle_rad {
+                continue;
+            }
+            let corners = qc.map(|idx| if idx < 3 { (f0, idx) } else { (f1, idx - 3) });
+            candidates.push((
+                angle,
+                PlanarTriangleJoin {
+                    faces: [f0, f1],
+                    verts: qv,
+                    corners,
+                },
+            ));
+        }
+
+        candidates.sort_by(|(a0, p0), (a1, p1)| {
+            a0.total_cmp(a1)
+                .then_with(|| p0.faces.cmp(&p1.faces))
+                .then_with(|| p0.verts.cmp(&p1.verts))
+        });
+
+        let mut used = vec![false; nf];
+        let mut plans = Vec::new();
+        for (_, plan) in candidates {
+            let [f0, f1] = plan.faces;
+            if used[f0] || used[f1] {
+                continue;
+            }
+            used[f0] = true;
+            used[f1] = true;
+            plans.push(plan);
+        }
+        Ok(plans)
     }
 
     /// 128-bit fingerprint of everything the self-intersection check reads: vertex positions
